@@ -1,0 +1,123 @@
+namespace audio
+
+pub const BANDS: u64 = 32
+priv const N: u64 = 1024
+priv const RATE: f32 = 48_000.0
+priv const LOWEST: f32 = 40.0
+priv const HIGHEST: f32 = 14_000.0
+priv const BASS_BINS: u64 = 3
+priv const TURN: f32 = 6.2831853
+
+pub struct Beat { pub bands: Vec<f32> = [], pub level: f32 = 0.0, pub kick: f32 = 0.0 }
+
+pub struct Ear {
+    priv sound: Vec<f32> = []
+    priv re: Vec<f32> = []
+    priv im: Vec<f32> = []
+    priv shape: Vec<f32> = []
+    priv cosines: Vec<f32> = []
+    priv sines: Vec<f32> = []
+    priv edges: Vec<u64> = []
+    priv deepest: f32 = 0.0
+}
+
+pub fn Ear.new() -> Ear { Ear {} }
+
+priv fn band_edge(b: u64) -> u64 {
+    let hz = LOWEST * std.f32.pow(HIGHEST / LOWEST, b.to_f32() / BANDS.to_f32())
+    std.num.clamp((hz * N.to_f32() / RATE).to_u64(), 1, N / 2 - 1)
+}
+
+priv fn Ear.wake(mut e: Ear) {
+    if !e.sound.is_empty() { return }
+    e.sound = [0.0f32 for _ in 0..N]
+    e.re = [0.0f32 for _ in 0..N]
+    e.im = [0.0f32 for _ in 0..N]
+    e.draw_tables()
+}
+
+priv fn Ear.draw_tables(mut e: Ear) {
+    e.shape = [0.5 - 0.5 * std.f32.cos(TURN * i.to_f32() / (N - 1).to_f32()) for i in 0..N]
+    e.cosines = [std.f32.cos(0.0 - TURN * i.to_f32() / N.to_f32()) for i in 0..N / 2]
+    e.sines = [std.f32.sin(0.0 - TURN * i.to_f32() / N.to_f32()) for i in 0..N / 2]
+    e.edges = [band_edge(b) for b in 0..BANDS + 1]
+}
+
+priv fn Ear.put_in_order(mut e: Ear) {
+    let j: u64 = 0
+    for i in 1..N {
+        let bit = N >> 1
+        while j & bit != 0 { j = j ^ bit; bit = bit >> 1 }
+        j = j | bit
+        if i >= j { continue }
+        let was = e.re[i]
+        e.re[i] = e.re[j]
+        e.re[j] = was
+    }
+}
+
+priv fn Ear.cross(mut e: Ear, a: u64, b: u64, turn: u64) {
+    let (wr, wi) = (e.cosines[turn], e.sines[turn])
+    let xr = e.re[b] * wr - e.im[b] * wi
+    let xi = e.re[b] * wi + e.im[b] * wr
+    e.re[b] = e.re[a] - xr
+    e.im[b] = e.im[a] - xi
+    e.re[a] += xr
+    e.im[a] += xi
+}
+
+priv fn Ear.part(mut e: Ear, len: u64) {
+    let from: u64 = 0
+    while from < N {
+        for k in 0..len / 2 { e.cross(from + k, from + k + len / 2, k * (N / len)) }
+        from += len
+    }
+}
+
+priv fn Ear.take_apart(mut e: Ear) {
+    e.put_in_order()
+    let len: u64 = 2
+    while len <= N { e.part(len); len *= 2 }
+}
+
+priv fn Ear.power(e: Ear, k: u64) -> f32 { e.re[k] * e.re[k] + e.im[k] * e.im[k] }
+
+priv fn Ear.band(e: Ear, b: u64) -> f32 {
+    let from = e.edges[b]
+    let top: f32 = 0.0
+    for k in from..std.num.max(e.edges[b + 1], from + 1) { top = std.f32.max(top, e.power(k)) }
+    let db = 20.0 * std.f32.log10(std.f32.sqrt(top) / (N / 4).to_f32() + 0.000001)
+    std.f32.clamp((db + 62.0 + b.to_f32() * 0.55) / 56.0, 0.0, 1.0)
+}
+
+priv fn Ear.bass(mut e: Ear, level: f32) -> f32 {
+    let sum: f32 = 0.0
+    for k in 1..BASS_BINS + 1 { sum += e.power(k) }
+    let deep = std.f32.sqrt(sum) / (N / 4).to_f32()
+    e.deepest = std.f32.max(std.f32.max(deep, e.deepest * 0.997), 0.02)
+    std.f32.clamp(deep / e.deepest * (0.35 + 0.65 * level), 0.0, 1.0)
+}
+
+pub fn Ear.measure(mut e: Ear, sound: [f32]) -> Beat {
+    e.wake()
+    let power: f32 = 0.0
+    for i in 0..N {
+        e.re[i] = sound[i] * e.shape[i]
+        e.im[i] = 0.0
+        power += sound[i] * sound[i]
+    }
+    e.take_apart()
+    let level = std.f32.clamp(std.f32.sqrt(power / N.to_f32()) * 3.2, 0.0, 1.0)
+    Beat { bands: [e.band(b) for b in 0..BANDS], level, kick: e.bass(level) }
+}
+
+pub fn Ear.hear(mut e: Ear) -> Beat needs { Native } {
+    e.wake()
+    let sound = std.mem.replace(mut e.sound, [])
+    let known = Native.heard(mut sound, N.to_i32()) != 0
+    let beat = if known { e.measure(sound.view_of()) } else { Beat {} }
+    e.sound = move sound
+    beat
+}
+
+pub fn listen(on: bool) needs { Native } { Native.listen(if on { 1 } else { 0 }) }

@@ -1,0 +1,285 @@
+namespace film
+
+priv const POLL_MOST_MS: u64 = 8
+priv const REDRAW_NS: u64 = 250_000_000
+priv const TELL_NS: u64 = 10_000_000_000
+priv const TRIES: u64 = 4
+priv const GONE: str = "https://redirector.googlevideo.com/videoplayback?clen=9000000"
+priv const ROUNDS: i64 = 6
+priv const ROUND_REST_MS: i64 = 500
+priv const CALM_NS: u64 = 20_000_000_000
+
+struct Desk {
+    id: str
+    questions: std.sync.Channel<u64>
+    answers: std.sync.Channel<Answer>
+}
+
+enum Answer { Found { film: innertube.Film }, Failed { why: str } }
+
+linear struct Stage {
+    reel: Reel
+    wish: Wish
+    tally: Tally
+    waiting: bool
+    resume_ms: u64
+    tries: u64
+    lost_ns: u64
+    began_ns: u64
+    next: u64
+    why: str
+    fresh: bool
+    easing: bool
+    height: u64
+    fits: bool
+    cores: u64
+    pace: video.Pace
+    effort: video.Effort
+}
+
+priv fn is_passing(e: innertube.Error) -> bool { e is .Http { .. } | .Offline { .. } | .TimedOut }
+
+priv fn say(e: innertube.Error) -> str {
+    match e {
+        .Unplayable { .. } => "This video is not available"
+        .Account { .. } => "YouTube wants a sign in for this video"
+        .Offline { .. } => "No connection to YouTube"
+        .Http { .. } | .TimedOut => "YouTube did not hand out this video"
+        _ => e.message()
+    }
+}
+
+priv fn find_live_too(mut guest: str, id: str, tallest: u64) -> innertube.Film needs { http.Client, innertube.SixLine, std.tasks.Tasks } fails { innertube.Error } {
+    let film = innertube.resolve_film(mut guest, id, tallest)?
+    film.picture = innertube.tune_in(film.picture)?
+    film.sound = innertube.tune_in(film.sound)?
+    film
+}
+
+priv fn resolve_patiently(id: str, tallest: u64) -> Answer needs { http.Client, innertube.SixLine, std.tasks.Tasks } {
+    let why = ""
+    for turn in 0i64..ROUNDS {
+        let guest = ""
+        match try find_live_too(mut guest, id, tallest) {
+            .Ok(film) => return .Found { film: film.clone() }
+            .Err(e) => {
+                why = say(e)
+                if !is_passing(e) { break }
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(ROUND_REST_MS * (turn + 1)))) is .Err(_) { break }
+    }
+    .Failed { why }
+}
+
+fn resolve_all(desk: Desk) needs { http.Client, innertube.SixLine, std.tasks.Tasks } {
+    while (try desk.questions.recv()).ok() is .Some(tallest) { let _ = desk.answers.try_send(resolve_patiently(desk.id, tallest)) }
+}
+
+priv fn Stage.ask(mut s: Stage, desk: Desk, at_ms: u64) {
+    s.waiting = true
+    s.resume_ms = at_ms
+    if !s.easing { let _ = desk.questions.try_send(s.wish.tallest) }
+}
+
+priv fn Stage.open_film(mut s: Stage, d: video.Deck, film: innertube.Film) needs { audio.Native, std.sys.Clock, std.sys.Stdio, video.Chip } {
+    s.height = std.num.min(film.width, film.height)
+    std.sys.Stdio.eprintln("film ${film.width}x${film.height}@${film.fps} ${film.picture.mime}")
+    let source = Source { picture: film.picture.url.clone(), picture_ua: film.picture.user_agent.clone(), sound: film.sound.url.clone(), sound_ua: film.sound.user_agent.clone() }
+    let place = if s.resume_ms == 0 && film.is_live() { film.sound.air.start_ms() } else { s.resume_ms }
+    s.reel.load(d, move source, place)
+}
+
+priv fn Stage.ease_film(mut s: Stage, d: video.Deck, film: innertube.Film) needs { audio.Native, std.sys.Clock, std.sys.Stdio, video.Chip } {
+    if std.num.min(film.width, film.height) == s.height { return }
+    std.sys.Stdio.eprintln("${if s.fits { "the window asks for" } else { "this computer is too slow, now" }} ${film.width}x${film.height}@${film.fps}")
+    s.height = std.num.min(film.width, film.height)
+    s.fresh = true
+    s.reel.swap_picture(d, film.picture.url, film.picture.user_agent)
+}
+
+priv fn Stage.watch_pace(mut s: Stage, desk: Desk) needs { std.sys.Clock, video.Chip } {
+    let at = (std.sys.Clock.now() / 1000).to_i64()
+    let look = s.reel.look
+    if look.stalls > s.tally.stalls && look.ahead_bytes > 0 { s.pace.note_stall() }
+    s.effort.shown = look.shown
+    s.effort.late = look.late
+    if s.waiting || s.easing || s.fresh || s.reel.cue.rests() || look.over { s.pace.restart(s.effort, at) }
+    if s.waiting || s.easing { return }
+    let next = s.pace.judge(s.effort, s.height, at)
+    if next == 0 { return }
+    s.fits = false
+    s.change_height(desk, next)
+}
+
+priv fn Stage.change_height(mut s: Stage, desk: Desk, height: u64) {
+    s.wish.tallest = height
+    s.easing = true
+    let _ = desk.questions.try_send(height)
+}
+
+priv fn Stage.grow_to(mut s: Stage, desk: Desk, window: u64) needs { video.Chip } {
+    if !s.fits || s.waiting || s.easing { return }
+    let height = video.fitting_height(window, s.cores, video.Chip.ready() != 0)
+    if height > s.wish.tallest { s.change_height(desk, height) }
+}
+
+priv fn Stage.hear_desk(mut s: Stage, d: video.Deck, desk: Desk) needs { audio.Native, std.sys.Clock, std.sys.Stdio, video.Chip } {
+    let .Some(answer) = desk.answers.try_recv().ok() else { return }
+    let easing = s.easing && !s.waiting
+    s.waiting = false
+    s.easing = false
+    if easing {
+        if answer is .Found { film } { s.ease_film(d, film) }
+        return
+    }
+    match answer {
+        .Found { film } => s.open_film(d, film)
+        .Failed { why } => s.why = why.clone()
+    }
+}
+
+priv fn Stage.mend(mut s: Stage, desk: Desk) needs { std.sys.Clock, video.Chip } {
+    if s.waiting || !s.why.is_empty() { return }
+    let trouble = s.reel.trouble()
+    if trouble == .None { return }
+    let now = std.sys.Clock.now()
+    if now - s.lost_ns > CALM_NS { s.tries = 0 }
+    if trouble == .Broken || s.tries >= TRIES {
+        s.why = if trouble == .Broken { "This video cannot be decoded" } else { "The connection to YouTube was lost" }
+        return
+    }
+    s.tries += 1
+    s.lost_ns = now
+    s.tally.renewed += 1
+    s.ask(desk, s.reel.place_ms())
+}
+
+priv fn Stage.go_to(mut s: Stage, d: video.Deck, ms: u64) needs { audio.Native, std.sys.Clock, video.Chip } {
+    s.fresh = true
+    if s.waiting { s.resume_ms = ms; return }
+    s.reel.seek(d, ms)
+}
+
+priv fn Stage.heed(mut s: Stage, d: video.Deck, screen: Screen, msg: Msg) needs { audio.Native, std.sys.Clock, video.Chip } {
+    match msg {
+        .Quit => {}
+        .Pause => s.reel.set_paused(!s.reel.cue.paused)
+        .Skip { by_ms } => s.go_to(d, std.num.max(s.reel.place_ms().to_i64() + by_ms, 0).to_u64())
+        .To { part } => s.go_to(d, screen.target_of(part))
+    }
+}
+
+priv fn Stage.act(mut s: Stage, d: video.Deck, since_ms: u64) needs { audio.Native, std.sys.Clock, video.Chip } {
+    if s.next >= s.wish.plans.len() || since_ms < s.wish.plans[s.next].at_ms { return }
+    let deed = s.wish.plans[s.next].deed
+    s.next += 1
+    match deed {
+        .Seek { ms } => s.go_to(d, ms)
+        .Pause => s.reel.set_paused(true)
+        .Resume => s.reel.set_paused(false)
+        .Speed { percent } => s.reel.set_speed(d, percent)
+        .Lose => s.reel.load(d, Source { picture: GONE.clone(), sound: s.reel.source.sound.clone(), sound_ua: s.reel.source.sound_ua.clone() }, s.reel.place_ms())
+    }
+}
+
+priv fn Stage.words(s: Stage) -> str {
+    if !s.why.is_empty() { return s.why.clone() }
+    if s.waiting { return "Connecting" }
+    if s.reel.cue.paused { return "Paused" }
+    if s.reel.is_over() { return "Finished" }
+    if s.reel.cue.holding { "Buffering" } else { "" }
+}
+
+priv fn Stage.fill(s: Stage, mut screen: Screen) {
+    screen.place_ms = if s.waiting { s.resume_ms } else { s.reel.place_ms() }
+    screen.length_ms = s.reel.length_ms()
+    screen.note = s.words()
+}
+
+priv fn hang(d: video.Deck, mut sh: ui.Window) -> (u64, u64) needs { video.Chip, ui.WindowHost, ui.MacUnsafeHost } {
+    let native = d.native()
+    if native != 0 {
+        let _ = sh.bind_external(SLOT, .PixelBuffer, native, true)
+        return d.size()
+    }
+    d.show { pixels, w, h => if sh.upload_external(SLOT, pixels, w, h, ui.PixelOrder.Bgra8) { (w, h) } else { (0u64, 0u64) } } ?? (0u64, 0u64)
+}
+
+priv fn Stage.draw_picture(mut s: Stage, d: video.Deck, mut sh: ui.Window, mut screen: Screen) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Clock, video.Chip } {
+    let since = std.sys.Clock.now()
+    if !d.take() { return false }
+    let size = hang(d, mut sh)
+    s.effort.busy_us += ((std.sys.Clock.now() - since) / 1000).to_i64()
+    screen.wide = size.0
+    screen.high = size.1
+    if s.began_ns == 0 { s.began_ns = std.sys.Clock.now() }
+    s.tally.note(d.look(), (std.sys.Clock.now() / 1000).to_i64(), !s.reel.cue.rests() && !s.fresh)
+    s.fresh = s.reel.cue.rests()
+    true
+}
+
+priv fn Stage.turn(mut s: Stage, d: video.Deck, desk: Desk, mut screen: Screen) needs { audio.Native, std.sys.Clock, std.sys.Stdio, video.Chip } {
+    for msg in std.mem.replace(mut screen.asked, []) { s.heed(d, screen, msg) }
+    if s.began_ns > 0 { s.act(d, (std.sys.Clock.now() - s.began_ns) / 1_000_000) }
+    s.hear_desk(d, desk)
+    s.reel.turn(d)
+    s.mend(desk)
+    s.watch_pace(desk)
+    s.tally.dropped = s.reel.look.dropped
+    s.tally.stalls = s.reel.look.stalls
+}
+
+priv fn Stage.is_done(s: Stage, now: u64) -> bool {
+    s.wish.stop_ms > 0 && ((s.began_ns > 0 && now - s.began_ns >= s.wish.stop_ms * 1_000_000) || s.reel.is_over() || !s.why.is_empty())
+}
+
+priv fn Stage.tell(s: Stage) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("at=${clock_text(s.reel.place_ms())} sound_ms=${s.reel.sound.pos_ms} ahead_mb=${s.reel.look.ahead_bytes / 1_000_000} ${s.tally.line()} ${s.words()}")
+}
+
+priv fn Stage.loop_window(mut s: Stage, d: video.Deck, desk: Desk, mut sh: ui.Window) needs { ui.WindowHost, ui.MacUnsafeHost, audio.Native, std.sys.Clock, std.sys.Stdio, std.mem.Arena, video.Chip } {
+    let screen = Screen {}
+    let scene = ui.Scene.open<Msg>(2048, 960.0, 574.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+    let drawn: u64 = 0
+    let told = std.sys.Clock.now()
+    while !s.is_done(std.sys.Clock.now()) {
+        let open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_inputs_with(std.num.min(d.nap_us() / 1000, POLL_MOST_MS), mut into, mut scene, mut screen, text, draw, on)
+        }
+        if !open { break }
+        s.turn(d, desk, mut screen)
+        d.fit_window(sh.pixel_size().h.to_u64())
+        s.grow_to(desk, sh.pixel_size().h.to_u64())
+        let now = std.sys.Clock.now()
+        if now - told > TELL_NS { told = now; s.tell() }
+        if !s.draw_picture(d, mut sh, mut screen) && now - drawn < REDRAW_NS { continue }
+        drawn = now
+        s.fill(mut screen)
+        scene.invalidate()
+        let kind = scene.step_with(screen, mut sh, text, draw)
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+    }
+}
+
+fn run_stage(move wish: Wish, d: video.Deck, desk: Desk, cores: u64) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, audio.Native, std.sys.Clock, std.sys.Stdio, std.mem.Arena, video.Chip } {
+    let .Some(reel) = Reel.open(false) else { return 4 }
+    reel.set_volume(100, wish.muted)
+    let sh = ui.Window.open(960.0, 574.0, "BloodyTube film", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let s = Stage { reel: move reel, wish: move wish, tally: Tally {}, waiting: false, resume_ms: 0, tries: 0, lost_ns: 0, began_ns: 0, next: 0, why: "", fresh: true, easing: false, height: 0, fits: false, cores, pace: video.Pace {}, effort: video.Effort {} }
+    if sh.is_open() {
+        s.fits = s.wish.tallest == 0
+        if s.fits { s.wish.tallest = video.fitting_height(sh.pixel_size().h.to_u64(), cores, video.Chip.ready() != 0) }
+        s.ask(desk, 0)
+        s.loop_window(d, desk, mut sh)
+    }
+    s.tell()
+    let status: u8 = if s.why.is_empty() && s.tally.drawn > 0 { 0 } else { 3 }
+    let Stage { reel: r, .. } = move s
+    Reel.close(move r)
+    sh.close()
+    status
+}

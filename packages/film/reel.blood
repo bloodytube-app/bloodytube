@@ -1,0 +1,104 @@
+namespace film
+
+@derive(Eq)
+pub struct Source {
+    pub picture: str = ""
+    pub picture_ua: str = ""
+    pub sound: str = ""
+    pub sound_ua: str = ""
+}
+
+pub linear struct Reel {
+    priv player: audio.Player
+    pub source: Source
+    pub cue: Cue
+    pub look: video.Look
+    pub sound: audio.Snapshot
+    priv rested: bool
+}
+
+pub fn Reel.open(null_output: bool) -> Option<Reel> needs { audio.Native } {
+    let .Some(player) = audio.Player.open(null_output) else { return .None }
+    .Some(Reel { player: move player, source: Source {}, cue: Cue {}, look: video.Look {}, sound: audio.Snapshot {}, rested: false })
+}
+
+pub fn Reel.close(move r: Reel) needs { audio.Native } {
+    let Reel { player, .. } = move r
+    audio.Player.close(move player)
+}
+
+priv fn Reel.rest(mut r: Reel, on: bool) needs { audio.Native } {
+    r.rested = on
+    r.player.set_paused(on)
+}
+
+priv fn Reel.load_sound(mut r: Reel, at_ms: u64) needs { audio.Native } {
+    if r.cue.silent { r.player.stop(); return }
+    let _ = r.player.load(r.source.sound, r.source.sound_ua)
+    r.rest(true)
+    if at_ms > 0 { r.player.seek_ms(0, at_ms) }
+}
+
+pub fn Reel.load(mut r: Reel, d: video.Deck, move source: Source, at_ms: u64) needs { audio.Native, std.sys.Clock, video.Chip } {
+    r.source = move source
+    r.cue = Cue { paused: r.cue.paused, silent: r.source.sound.is_empty() }
+    d.load(r.source.picture, r.source.picture_ua, at_ms)
+    r.load_sound(at_ms)
+    r.note(d)
+}
+
+pub fn Reel.swap_picture(mut r: Reel, d: video.Deck, url: str, user_agent: str) needs { audio.Native, std.sys.Clock, video.Chip } {
+    r.source.picture = url.clone()
+    r.source.picture_ua = user_agent.clone()
+    r.cue.holding = true
+    if !r.cue.silent { r.rest(true) }
+    d.swap(url, user_agent)
+    r.note(d)
+}
+
+pub fn Reel.seek(mut r: Reel, d: video.Deck, to_ms: u64) needs { audio.Native, std.sys.Clock, video.Chip } {
+    r.cue.holding = true
+    d.seek(to_ms)
+    if r.sound.state is .Ended | .Failed {
+        r.load_sound(to_ms)
+    } else if !r.cue.silent {
+        r.rest(true)
+        r.player.seek_ms(0, to_ms)
+    }
+    r.note(d)
+}
+
+pub fn Reel.set_paused(mut r: Reel, on: bool) { r.cue.paused = on }
+
+pub fn Reel.set_volume(r: Reel, volume: u8, muted: bool) needs { audio.Native } { r.player.set_volume(volume, muted) }
+
+fn Reel.set_speed(r: Reel, d: video.Deck, percent: u32) needs { audio.Native, std.sys.Clock } {
+    r.player.set_speed(percent)
+    d.set_speed(percent)
+}
+
+priv fn Reel.note(mut r: Reel, d: video.Deck) needs { audio.Native, std.sys.Clock, video.Chip } {
+    r.sound = r.player.snapshot()
+    r.look = d.look()
+}
+
+priv fn Reel.keep_time(r: Reel, d: video.Deck) needs { std.sys.Clock, video.Chip } {
+    let rests = r.cue.rests()
+    if r.cue.runs_alone(r.sound.state) { d.run_alone(!rests && !r.look.over); return }
+    if r.sound.state is .Playing | .Paused { d.hear(r.sound.pos_ms, r.sound.state == .Playing && !rests) }
+}
+
+pub fn Reel.turn(mut r: Reel, d: video.Deck) needs { audio.Native, std.sys.Clock, video.Chip } {
+    r.note(d)
+    r.cue.follow(r.look, r.sound.state)
+    if !r.cue.silent && r.cue.rests() != r.rested { r.rest(r.cue.rests()) }
+    r.keep_time(d)
+}
+
+pub fn Reel.place_ms(r: Reel) -> u64 { (std.num.max(r.look.clock_us, 0) / 1000).to_u64() }
+
+pub fn Reel.length_ms(r: Reel) -> u64 { std.num.max(r.sound.dur_ms, (r.look.reading.dur_us / 1000).to_u64()) }
+
+pub fn Reel.is_over(r: Reel) -> bool { r.cue.is_over(r.look, r.sound.state) }
+
+pub fn Reel.trouble(r: Reel) -> Trouble { trouble_of(r.look, if r.cue.silent { audio.Snapshot {} } else { r.sound }) }

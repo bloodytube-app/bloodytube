@@ -1,0 +1,158 @@
+namespace bloodytube
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return "$xdg/bloodytube"
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/.config/bloodytube"
+}
+
+priv fn run_cli_search(query: str) -> u8 needs { http.Client, std.sys.Stdio } {
+    let res = try innertube.search_songs(query)
+    let .Ok(tracks) = move res else {
+        std.sys.Stdio.eprintln("search failed")
+        return 1
+    }
+    for t in tracks {
+        let line = "${t.id}\t${t.title}\t${t.artist}\t${core.format_clock(t.duration_ms)}\n"
+        let bytes: [u8] = line
+        let _ = std.sys.Stdio.write_out(bytes) ?? {}
+    }
+    0
+}
+
+priv fn run_tui_session(move initial: core.State, live: bool, save_path: str) -> u8 needs {
+    std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, std.tasks.Tasks
+} {
+    let config = tui.RunConfig { title: "BloodyTube", mouse: true }
+    let rt = tui.Runtime.new<core.Msg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    rt.set_theme(blood_theme())
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let l = lanes.Lanes.open()
+    defer l.release()
+    let state = move initial
+    if live { prepare(mut state) }
+    l.order(.SetVolume { volume: state.play.volume, muted: state.play.muted })
+    flush_effects(mut state, l)
+    let status: i32 = 0
+    provide { FromTerminal(waker) } {
+        scope {
+            let library = fork { lanes.library_worker("", l) }
+            let fast = fork { lanes.fast_worker("", l) }
+            let words = fork { lanes.words_worker(l) }
+            let now = fork { lanes.stream_worker(innertube.Lock {}, l.streams.now, live, l.inbox) }
+            let ahead = fork { lanes.stream_worker(innertube.Lock {}, l.streams.ahead, false, l.inbox) }
+            let sound = fork { lanes.audio_worker(false, l) }
+            status = tui.run(
+                mut rt, mut state, config, wake, l.inbox,
+                { mut s, mut v => draw_app(s, mut v) },
+                { mut s, move msg => handle_msg(mut s, move msg, l, save_path) },
+                { mut s, ev, _ => handle_input(mut s, ev, l, save_path) },
+            )
+            l.close()
+            let _ = library.join()
+            let _ = fast.join()
+            let _ = words.join()
+            let _ = now.join()
+            let _ = ahead.join()
+            let _ = sound.join()
+        }
+    }
+    state.save_on_quit(save_path, if status == 0 { 0 } else { 1 })
+}
+
+priv fn prepare(mut s: core.State) {
+    core.on(mut s, .LoadHome)
+    let restored = s.now_id()
+    if !restored.is_empty() { s.asks.push(.Prefetch { video_id: restored }) }
+}
+
+priv fn handle_msg(mut s: core.State, move msg: core.Msg, l: lanes.Lanes, save: str) -> tui.Action needs { std.sys.Clock, std.sys.Fs } {
+    s.wall_s = std.time.wall_ns().to_u64() / 1_000_000_000
+    heed(mut s, move msg, l)
+    s.keep_likes(save)
+    if s.quit { .Quit } else { .Redraw }
+}
+
+priv fn handle_input(mut s: core.State, ev: terminal.Event, l: lanes.Lanes, save: str) -> tui.Action needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(msg) = map_event(s, ev) else { return .None }
+    handle_msg(mut s, move msg, l, save)
+}
+
+priv fn write_report(rep: ReplayReport) -> u8 needs { std.sys.Stdio } {
+    let out = "${std.json.encode(rep)}\n"
+    let bytes: [u8] = out
+    let _ = std.sys.Stdio.write_out(bytes) ?? {}
+    0
+}
+
+fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
+    let out = "$text\n"
+    let bytes: [u8] = out
+    let _ = std.sys.Stdio.write_out(bytes) ?? {}
+    0
+}
+
+priv fn run_headless_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, audio.Native } {
+    let dir = if args.len() > 1 { args[1].clone() } else { "fixtures" }
+    if args[0] == "--replay" { return write_report(run_replay(dir)) }
+    let iters = if args.len() > 2 { (try std.num.parse_u64(args[2])).ok() ?? 100 } else { 100 }
+    if args[0] == "--growth" { return write_line("${run_growth_kb(dir, iters)}") }
+    write_report(run_bench_iters(dir, iters))
+}
+
+priv fn is_headless_flag(flag: str) -> bool {
+    flag == "--replay" || flag == "--bench" || flag == "--growth"
+}
+
+priv fn dispatch_flag(args: Vec<str>) -> u8 needs {
+    std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, std.tasks.Tasks
+} {
+    if is_headless_flag(args[0]) { return run_headless_cmd(args) }
+    if args[0] == "--demo" {
+        let dir = if args.len() > 1 { args[1].clone() } else { "fixtures" }
+        return run_tui_session(seed_demo_state(dir), false, "")
+    }
+    if args[0] == "--live-check" { return run_live_check(if args.len() > 1 { args[1].clone() } else { "" }) }
+    if args[0] == "--search" && args.len() > 1 { return run_cli_search(args[1]) }
+    1
+}
+
+priv fn dispatch_args(args: Vec<str>) -> u8 needs {
+    std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, std.tasks.Tasks
+} {
+    if args.is_empty() {
+        let cfg = config_dir()
+        return run_tui_session(core.State.load_dir(cfg), true, cfg)
+    }
+    dispatch_flag(args)
+}
+
+pub fn main() -> u8 {
+    let dns_key = std.crypto.SipKey.from_bytes([0x62u8, 0x6c, 0x6f, 0x6f, 0x64, 0x79, 0x74, 0x75, 0x62, 0x65, 0x32, 0x30, 0x32, 0x36, 0x66, 0x61])
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        audio.Native,
+        tls.Unaudited,
+        innertube.JscUnlock,
+        innertube.SixLine.Live,
+    } {
+        provide { http.HostLookup.CachedWithKey(dns_key, 300_000_000_000u64) } {
+            provide { http.Client.Live } {
+                provide { http.Client.Decompress(8 * 1024 * 1024) } {
+                    dispatch_args(std.os.args())
+                }
+            }
+        }
+    }
+}

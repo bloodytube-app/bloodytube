@@ -1,0 +1,92 @@
+namespace film
+
+@derive(Copy, Eq, Show)
+enum Deed { Seek { ms: u64 }, Pause, Resume, Lose, Speed { percent: u32 } }
+
+@derive(Copy, Eq, Show)
+struct Plan { at_ms: u64, deed: Deed }
+
+@derive(Eq, Show)
+struct Wish {
+    id: str = ""
+    tallest: u64 = 0
+    muted: bool = false
+    by_hand: bool = false
+    stop_ms: u64 = 0
+    plans: Vec<Plan> = []
+}
+
+priv fn number(s: str) -> u64 { (try std.num.parse_u64(s)).ok() ?? 0 }
+
+priv fn before(s: str, mark: str) -> str {
+    let parts = s.split(mark)
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+fn id_in(text: str) -> str {
+    for mark in ["v=", "youtu.be/", "/shorts/", "/embed/"] {
+        let parts = text.split(mark)
+        if parts.len() > 1 { return before(before(before(parts[1], "&"), "?"), "/") }
+    }
+    text.clone()
+}
+
+priv fn is_id_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' }
+
+fn is_id(id: str) -> bool {
+    if id.len() != 11 { return false }
+    for b in std.bytes.of_str(id).view_of() { if !is_id_byte(b) { return false } }
+    true
+}
+
+priv fn speed_in(name: str, value: str) -> Option<Deed> {
+    if name == "speed" { .Some(.Speed { percent: std.num.clamp(number(value), 25, 200).to_u32() }) } else { .None }
+}
+
+priv fn deed_in(name: str, value: str) -> Option<Deed> {
+    match name {
+        "seek" => .Some(.Seek { ms: number(value) * 1000 })
+        "pause" => .Some(.Pause)
+        "resume" => .Some(.Resume)
+        "lose" => .Some(.Lose)
+        _ => speed_in(name, value)
+    }
+}
+
+fn plan_in(text: str) -> Option<Plan> {
+    let parts = text.split(":")
+    if parts.len() < 2 { return .None }
+    let .Some(deed) = deed_in(parts[1], if parts.len() == 3 { parts[2].clone() } else { "" }) else { return .None }
+    .Some(Plan { at_ms: number(parts[0]) * 1000, deed })
+}
+
+priv fn Wish.set(mut w: Wish, name: str, value: str) -> bool {
+    match name {
+        "--tall" => w.tallest = number(value)
+        "--for" => w.stop_ms = number(value) * 1000
+        "--do" => {
+            let .Some(plan) = plan_in(value) else { return false }
+            w.plans.push(plan)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Wish.take(mut w: Wish, args: Vec<str>, mut i: u64) -> bool {
+    let word = args[i].clone()
+    i += 1
+    if word == "--mute" { w.muted = true; return true }
+    if word == "--soft" { w.by_hand = true; return true }
+    if !word.starts_with("--") { w.id = id_in(word); return true }
+    if i >= args.len() { return false }
+    i += 1
+    w.set(word, args[i - 1])
+}
+
+fn read_wish(args: Vec<str>) -> Option<Wish> {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() { if !w.take(args, mut i) { return .None } }
+    if is_id(w.id) { .Some(move w) } else { .None }
+}

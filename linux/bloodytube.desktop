@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BloodyTube
+Comment=YouTube Music without the browser
+Exec=bloodytube-gui
+Icon=bloodytube
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=bloodytube-gui

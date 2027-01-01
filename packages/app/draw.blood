@@ -1,0 +1,14 @@
+namespace bloodytube
+
+pub fn draw_app(s: core.State, mut v: tui.View<core.Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, background: c_back() }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fill, background: c_back() }) { mut v =>
+            draw_sidebar(mut v, s)
+            draw_main(mut v, s)
+            draw_right(mut v, s)
+        }
+        draw_bar(mut v, s)
+        draw_palette(mut v, s)
+        draw_toast(mut v, s)
+    }
+}

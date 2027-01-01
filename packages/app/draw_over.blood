@@ -1,0 +1,59 @@
+namespace bloodytube
+
+priv fn draw_palette_row(mut v: tui.View<core.Msg>, h: core.Hit, selected: bool) {
+    let bg = if selected { c_selected() } else { c_raised() }
+    let fg = if selected { c_text() } else { c_dim() }
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: bg, padding: tui.Insets { left: 1, right: 1 } }) { mut v =>
+        v.text(if selected { "▎" } else { " " }, tui.TextOptions { foreground: c_blood(), background: bg })
+        v.text_untrusted(h.label, tui.TextOptions { foreground: fg, background: bg, bold: selected, width: .Fill })
+        if !h.note.is_empty() {
+            v.text_untrusted(" ${h.note} ", tui.TextOptions { foreground: c_faint(), background: bg })
+        }
+        if !h.keys.is_empty() {
+            v.text(h.keys, tui.TextOptions { foreground: c_bright(), background: bg })
+        }
+    }
+}
+
+pub fn draw_palette(mut v: tui.View<core.Msg>, s: core.State) {
+    let .Some(p) = s.palette else { return }
+    let w = std.num.min(std.num.max(v.width().to_u64() - 8, 40u64), 68u64).to_u16()
+    v.overlay("palette", tui.Overlay {
+        width: .Fixed { cells: w }
+        height: .Fixed { cells: 16 }
+        background: c_raised()
+        border: .Rounded
+        border_color: c_blood()
+        padding: tui.Insets.all(1)
+        anchor: .Center
+    }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: c_back(), padding: tui.Insets { left: 1, right: 1 } }) { mut v =>
+            v.text("⌘K ", tui.TextOptions { foreground: c_blood(), background: c_back(), bold: true })
+            v.text_untrusted("${p.text}█", tui.TextOptions { foreground: c_text(), background: c_back(), width: .Fill })
+        }
+        v.spacer(.Fill, .Fixed { cells: 1 })
+        let (first, end) = row_window(p.found.len(), p.at, 11)
+        for i in first..end {
+            draw_palette_row(mut v, p.found[i], i == p.at)
+        }
+    }
+}
+
+pub fn draw_toast(mut v: tui.View<core.Msg>, s: core.State) {
+    if s.toast.is_empty() { return }
+    v.overlay("toast", tui.Overlay {
+        width: .Hug
+        height: .Fixed { cells: 3 }
+        background: c_raised()
+        border: .Rounded
+        border_color: c_blood()
+        padding: tui.Insets { left: 2, right: 2 }
+        anchor: .TopCenter
+        offset_x: 0
+        offset_y: 0
+        backdrop: false
+        trap_focus: false
+    }) { mut v =>
+        v.text_untrusted(s.toast, tui.TextOptions { foreground: c_text(), background: c_raised() })
+    }
+}

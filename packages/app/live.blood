@@ -1,0 +1,114 @@
+namespace bloodytube
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Good, Broken, Blocked }
+
+priv const LIVE_QUERY: str = "bach cello suite"
+priv const LIVE_SONGS: u64 = 5
+priv const LIVE_STEPS: u64 = 80
+priv const LIVE_STEP_MS: i64 = 250
+priv const LIVE_HEARD_MS: u64 = 3_000
+
+pub fn judge(e: innertube.Error) -> Verdict {
+    if e is .Refused | .Account { .. } | .Offline { .. } | .TimedOut { .Blocked } else { .Broken }
+}
+
+pub fn worst(all: Vec<Verdict>) -> Verdict {
+    if all.contains(.Broken) { return .Broken }
+    if all.contains(.Blocked) { .Blocked } else { .Good }
+}
+
+pub fn Verdict.code(v: Verdict) -> u8 {
+    match v {
+        .Good => 0
+        .Broken => 1
+        .Blocked => 3
+    }
+}
+
+priv fn note(step: str, found: Verdict, detail: str) -> Verdict needs { std.sys.Stdio } {
+    let _ = write_line("$step: $found, $detail")
+    found
+}
+
+priv fn note_count(step: str, n: u64) -> Verdict needs { std.sys.Stdio } {
+    note(step, if n > 0 { .Good } else { .Broken }, "$n found")
+}
+
+priv fn check_home() -> Verdict needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    match try innertube.fetch_home(innertube.Account {}, "") {
+        .Ok(page) => note_count("home", page.shelves.len())
+        .Err(e) => note("home", judge(e), "$e")
+    }
+}
+
+priv fn listen(p: audio.Player) -> audio.Snapshot needs { audio.Native, std.sys.Clock } {
+    let snap = p.snapshot()
+    for _ in 0..LIVE_STEPS {
+        if snap.state == .Failed || snap.pos_ms >= LIVE_HEARD_MS { break }
+        std.sys.Clock.sleep(std.time.millis(LIVE_STEP_MS))
+        snap = p.snapshot()
+    }
+    snap
+}
+
+priv fn play_stream(info: core.StreamInfo) -> Verdict needs { audio.Native, std.sys.Clock, std.sys.Stdio } {
+    let .Some(p) = audio.Player.open(true) else { return note("play", .Broken, "no audio engine") }
+    defer audio.Player.close(move p)
+    if !p.load(info.url, info.user_agent) { return note("play", .Broken, "the stream was not accepted") }
+    let snap = listen(p)
+    let heard = snap.frames_decoded > 0 && snap.pos_ms >= LIVE_HEARD_MS
+    note("play", if heard { .Good } else { .Broken }, "${info.mime}, ${snap.pos_ms} ms played, ${snap.frames_decoded} frames")
+}
+
+priv fn check_song(mut guest: str, id: str) -> Verdict needs { http.Client, innertube.SixLine, std.tasks.Tasks, audio.Native, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    match try innertube.resolve_stream(mut guest, id) {
+        .Ok(info) => if info.from_fallback { note("stream", .Broken, "only yt-dlp could open $id") } else { play_stream(info) }
+        .Err(e) => note("stream", judge(e), "$id: $e")
+    }
+}
+
+priv fn check_songs(songs: Vec<core.Track>) -> Verdict needs { http.Client, innertube.SixLine, std.tasks.Tasks, audio.Native, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let guest = ""
+    let turned: Vec<Verdict> = []
+    for i in 0..std.num.min(songs.len(), LIVE_SONGS) {
+        let found = check_song(mut guest, songs[i].id)
+        if found == .Good { return found }
+        turned.push(found)
+    }
+    worst(turned)
+}
+
+priv fn check_playing() -> Verdict needs { http.Client, innertube.SixLine, std.tasks.Tasks, audio.Native, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    match try innertube.search_songs(LIVE_QUERY) {
+        .Ok(songs) => {
+            let found = note_count("search", songs.len())
+            if found == .Good { check_songs(songs) } else { found }
+        }
+        .Err(e) => note("search", judge(e), "$e")
+    }
+}
+
+priv fn open_sample(lock: innertube.Lock) -> bool needs { std.sys.Process, innertube.JscUnlock } {
+    let signature = std.text.repeat("0123456789ABCDEF", 6)
+    let sealed = innertube.Sealed { url: "https://media.example.invalid/play?n=abcdefghijklmnop", signature: signature.clone(), field: "sig", pace: "abcdefghijklmnop" }
+    let .Some(url) = lock.open(sealed) else { return false }
+    !url.contains("n=abcdefghijklmnop&") && !url.contains(signature)
+}
+
+priv fn check_lock(helper: str) -> Verdict needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, innertube.JscUnlock } {
+    let .Some(dir) = (try std.os.temp_dir(std.sys.temp_dir(), "bloodytube-live")).ok() else { return note("premium", .Broken, "no temporary folder") }
+    defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+    let lock = innertube.Lock { helper: helper.clone(), dir: dir.clone(), patient: true }
+    if !lock.renew() { return note("premium", .Broken, "the player script could not be prepared") }
+    if !open_sample(lock) { return note("premium", .Broken, "the player script did not unlock a sample") }
+    note("premium", .Good, "the player script unlocks")
+}
+
+pub fn run_live_check(helper: str) -> u8 needs { std.sys.Host, std.os.Libc, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, std.tasks.Tasks } {
+    let found: Vec<Verdict> = [check_home(), check_playing()]
+    if !helper.is_empty() { found.push(check_lock(helper)) }
+    let all = worst(found)
+    let _ = write_line("live check: $all")
+    all.code()
+}

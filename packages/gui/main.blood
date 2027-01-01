@@ -1,0 +1,116 @@
+namespace gui
+
+priv fn exe_dir() -> str needs { std.sys.Process } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? "bloodytube-gui"
+    std.path.parent(exe) ?? "."
+}
+
+priv fn font_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BLOODYTUBE_FONTS") is .Some(dir) { return dir }
+    let home = exe_dir()
+    for dir in ["$home/../Resources/fonts", "assets/fonts"] {
+        if std.sys.Fs.exists(dir) ?? false { return dir.clone() }
+    }
+    "$home/../assets/fonts"
+}
+
+priv fn helper_path(name: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = "${exe_dir()}/$name"
+    if std.sys.Fs.exists(path) ?? false { path } else { "" }
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() { return "$xdg/bloodytube" }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/.config/bloodytube"
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    if on_mac() { return "$home/Library/Caches/bloodytube" }
+    "${std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"}/bloodytube"
+}
+
+fn move_in(old: str, home: str) needs { std.sys.Fs } {
+    let taken = std.sys.Fs.exists(home) ?? true
+    let waiting = std.sys.Fs.exists(old) ?? false
+    if home.is_empty() || taken || !waiting { return }
+    let _ = try std.sys.Fs.rename(old, home)
+}
+
+fn old_home(home: str) -> str { "${std.path.parent(home) ?? "."}/$OLD_NAME" }
+
+priv const OLD_NAME: str = "bloodym"
+priv const DNS_TTL_NS: u64 = 300_000_000_000
+priv const MAX_DECOMPRESS_BYTES: u64 = 8 * 1024 * 1024
+
+priv fn run_live() -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, std.sys.Host, std.sys.ProcSys, std.os.Libc, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, Glass, NowCenter, std.tasks.Tasks } {
+    let dir = config_dir()
+    let cache = cache_dir()
+    for home in [dir.clone(), cache.clone()] { move_in(old_home(home), home) }
+    let s = State { core: core.State.load_dir(dir) }
+    s.core.drawer = .Hidden
+    load_prefs(mut s, dir)
+    s.tube.load(dir)
+    s.load_saves(dir)
+    s.core.clips.on = s.prefs.start_with_video
+    let helper = helper_path("bloodytube-signin")
+    let updater = if s.prefs.check_updates { helper_path("bloodytube-update") } else { "" }
+    if !updater.is_empty() { s.update = .Idle }
+    s.tube.on = s.prefs.start_side != "music"
+    if s.tube.on && helper.is_empty() { s.load_spot() }
+    if helper.is_empty() { reload(mut s) } else { greet(mut s) }
+    let restored = s.core.now_id()
+    if !restored.is_empty() { s.errands.push(.Core(.Prefetch { video_id: restored })) }
+    let by_hand = !s.prefs.use_video_chip
+    let tallest = s.prefs.tallest_video
+    run_window(move s, Launch {
+        by_hand,
+        tallest,
+        fonts: font_dir(),
+        save: dir,
+        helper,
+        unlocker: helper_path("bloodytube-unlock"),
+        updater,
+        cache: if cache.is_empty() { "" } else { "$cache/covers" },
+        player: if cache.is_empty() { "" } else { "$cache/player" },
+    })
+}
+
+priv fn run_demo(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, std.sys.Host, std.sys.ProcSys, std.os.Libc, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, Glass, NowCenter, std.tasks.Tasks } {
+    let dir = if args.len() > 1 { args[1].clone() } else { "fixtures" }
+    run_window(demo_state(dir), Launch { fixtures: dir, fonts: font_dir() })
+}
+
+priv fn shoot_all(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out = if args.len() > 1 { args[1].clone() } else { "out/shots" }
+    let names: Vec<str> = if args.len() > 2 { args.slice(2, args.len()) } else { ["home", "search", "lyrics", "palette"] }
+    run_shots(out, names, "fixtures", font_dir())
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bloodytube-gui [--demo [fixtures]] [--shot [out_dir] [name..]]")
+    1
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, std.sys.Host, std.sys.ProcSys, std.os.Libc, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, Glass, NowCenter, std.tasks.Tasks } {
+    if args.is_empty() { return run_live() }
+    match args[0] {
+        "--demo" => run_demo(args)
+        "--shot" => shoot_all(args)
+        _ => usage()
+    }
+}
+
+pub fn main() -> u8 {
+    let dns_key = std.crypto.SipKey.from_bytes([0x62u8, 0x6c, 0x6f, 0x6f, 0x64, 0x79, 0x74, 0x75, 0x62, 0x65, 0x32, 0x30, 0x32, 0x36, 0x66, 0x61])
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost, ui.MacUnsafeHost, video.Chip, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, audio.Native, tls.Unaudited, innertube.JscUnlock, innertube.SixLine.Live, Glass, NowCenter } {
+        provide { http.HostLookup.CachedWithKey(dns_key, DNS_TTL_NS) } {
+            provide { http.Client.Live } {
+                provide { http.Client.Decompress(MAX_DECOMPRESS_BYTES) } {
+                    dispatch(std.os.args())
+                }
+            }
+        }
+    }
+}

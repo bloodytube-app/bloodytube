@@ -1,0 +1,77 @@
+namespace bloodytube
+
+priv fn draw_vein(mut v: tui.View<core.Msg>, s: core.State) {
+    v.progress(tui.ProgressOptions {
+        foreground: c_bright()
+        background: c_bar()
+        track_color: c_vein_track()
+        width: .Fill
+        permille: s.progress_permille()
+    })
+}
+
+priv fn draw_now_track(mut v: tui.View<core.Msg>, s: core.State, t: core.Track) {
+    let liked = if s.play.track is .Some(idx) { s.lib.is_liked(idx) } else { false }
+    v.row(tui.Box { width: .Fill }) { mut v =>
+        v.text_untrusted(t.title, tui.TextOptions { foreground: c_text(), bold: true, width: .Fill })
+        v.text(if liked { " ♥" } else { " ♡" }, tui.TextOptions { foreground: if liked { c_blood() } else { c_faint() } })
+    }
+    let has_err = !s.play.trouble.is_empty()
+    let sub = if has_err { s.play.trouble } else { t.artist }
+    v.text_untrusted(sub, tui.TextOptions { foreground: if has_err { c_bright() } else { c_dim() }, width: .Fill })
+}
+
+priv fn draw_now_left(mut v: tui.View<core.Msg>, s: core.State) {
+    v.col(tui.Box { width: .FillWeight { weight: 3 }, padding: tui.Insets { left: 2, right: 1 } }) { mut v =>
+        if s.current_track() is .Some(t) {
+            draw_now_track(mut v, s, t)
+        } else {
+            v.text("Nothing playing yet", tui.TextOptions { foreground: c_faint(), width: .Fill })
+            v.text("Press / to search or Ctrl+K for commands", tui.TextOptions { foreground: c_faint(), dim: true, width: .Fill })
+        }
+    }
+}
+
+priv fn repeat_badge(r: core.RepeatMode) -> str {
+    match r {
+        .Off => "R"
+        .All => "R*"
+        .One => "R1"
+    }
+}
+
+priv fn draw_transport(mut v: tui.View<core.Msg>, s: core.State) {
+    let shuf_col = if s.queue.shuffle { c_blood() } else { c_faint() }
+    let rep_col = if s.queue.repeat != .Off { c_blood() } else { c_faint() }
+    let play_col = if s.play.status == .Playing { c_bright() } else { c_text() }
+    v.row(tui.Box { width: .FillWeight { weight: 2 }, gap: 2, align: .Center, justify: .Center }) { mut v =>
+        v.text("S", tui.TextOptions { foreground: shuf_col, bold: s.queue.shuffle })
+        v.text("⏮", tui.TextOptions { foreground: c_dim() })
+        v.text(" ${status_glyph(s.play.status)} ", tui.TextOptions { foreground: c_back(), background: play_col, bold: true })
+        v.text("⏭", tui.TextOptions { foreground: c_dim() })
+        v.text(repeat_badge(s.queue.repeat), tui.TextOptions { foreground: rep_col, bold: s.queue.repeat != .Off })
+    }
+}
+
+priv fn draw_bar_right(mut v: tui.View<core.Msg>, s: core.State) {
+    let clock = "${core.format_clock(s.play.pos_ms)} / ${core.format_clock(s.play.dur_ms)}"
+    let vol = if s.play.muted { "MUTE" } else { "VOL ${s.play.volume}%" }
+    v.row(tui.Box { width: .FillWeight { weight: 3 }, gap: 2, align: .Center, justify: .End, padding: tui.Insets { right: 2 } }) { mut v =>
+        v.text(clock, tui.TextOptions { foreground: c_faint() })
+        v.text("P", tui.TextOptions { foreground: if s.drawer == .Now { c_blood() } else { c_faint() }, bold: s.drawer == .Now })
+        v.text("Q", tui.TextOptions { foreground: if s.drawer == .Queue { c_blood() } else { c_faint() }, bold: s.drawer == .Queue })
+        v.text("L", tui.TextOptions { foreground: if s.drawer == .Lyrics { c_blood() } else { c_faint() }, bold: s.drawer == .Lyrics })
+        v.text(vol, tui.TextOptions { foreground: if s.play.muted { c_bright() } else { c_dim() } })
+    }
+}
+
+pub fn draw_bar(mut v: tui.View<core.Msg>, s: core.State) {
+    v.col(tui.Box { width: .Fill, height: .Fixed { cells: 4 }, background: c_bar() }) { mut v =>
+        draw_vein(mut v, s)
+        v.row(tui.Box { width: .Fill, height: .Fill, align: .Center }) { mut v =>
+            draw_now_left(mut v, s)
+            draw_transport(mut v, s)
+            draw_bar_right(mut v, s)
+        }
+    }
+}

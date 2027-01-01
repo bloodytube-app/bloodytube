@@ -1,0 +1,20 @@
+namespace bloodytube
+
+pub layer FromTerminal(waker: terminal.Waker): lanes.Front needs { terminal.TermWakeSys } {
+    fn ring() { let _ = waker.wake() }
+    fn seen() -> bool { true }
+}
+
+pub fn flush_effects(mut s: core.State, l: lanes.Lanes) {
+    let asks = std.mem.replace(mut s.asks, [])
+    for ask in move asks { l.take(.Core(move ask)) }
+    let orders = std.mem.replace(mut s.orders, [])
+    for order in move orders { l.order(move order) }
+}
+
+pub fn heed(mut s: core.State, move msg: core.Msg, l: lanes.Lanes) {
+    let was = s.page
+    core.on(mut s, move msg)
+    if was != .Mix && s.page == .Mix && s.lib.mix.loading { l.take(.Mix { id: s.lib.mix.card.id.clone() }) }
+    flush_effects(mut s, l)
+}

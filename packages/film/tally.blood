@@ -1,0 +1,29 @@
+namespace film
+
+@derive(Copy, Show)
+struct Tally {
+    drawn: u64 = 0
+    dropped: u64 = 0
+    stalls: u64 = 0
+    off_sum_us: i64 = 0
+    off_worst_us: i64 = 0
+    gap_worst_us: i64 = 0
+    renewed: u64 = 0
+    last_draw_us: i64 = 0
+}
+
+fn Tally.note(mut t: Tally, look: video.Look, at_us: i64, steady: bool) {
+    t.drawn += 1
+    let off = look.clock_us - look.shown_us
+    t.off_sum_us += off
+    if steady {
+        if std.num.max(off, 0 - off) > std.num.max(t.off_worst_us, 0 - t.off_worst_us) { t.off_worst_us = off }
+        if t.last_draw_us > 0 { t.gap_worst_us = std.num.max(t.gap_worst_us, at_us - t.last_draw_us) }
+    }
+    t.last_draw_us = if steady { at_us } else { 0 }
+}
+
+fn Tally.line(t: Tally) -> str {
+    let mean = if t.drawn == 0 { 0 } else { t.off_sum_us / t.drawn.to_i64() / 1000 }
+    "drawn=${t.drawn} dropped=${t.dropped} stalls=${t.stalls} behind_ms(mean=$mean worst=${t.off_worst_us / 1000}) worst_gap_ms=${t.gap_worst_us / 1000} renewed=${t.renewed}"
+}

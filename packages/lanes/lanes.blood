@@ -1,0 +1,64 @@
+namespace lanes
+
+@derive(Eq)
+pub enum Call {
+    Core(core.Ask),
+    Mix { id: str },
+    Session(innertube.Account),
+}
+
+pub struct Lanes {
+    pub inbox: std.sync.Channel<core.Msg>
+    pub library: std.sync.Channel<Call>
+    pub fast: std.sync.Channel<Call>
+    pub words: std.sync.Channel<Call>
+    pub streams: innertube.StreamLanes
+    pub orders: std.sync.Channel<SoundCall>
+    pub lyric_ids: std.sync.Shared<std.sync.Mutex<Map<str, str>>>
+}
+
+pub fn Lanes.open() -> Lanes {
+    Lanes {
+        inbox: std.sync.Channel.unbounded()
+        library: std.sync.Channel.unbounded()
+        fast: std.sync.Channel.unbounded()
+        words: std.sync.Channel.unbounded()
+        streams: innertube.StreamLanes.new()
+        orders: std.sync.Channel.unbounded()
+        lyric_ids: std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+    }
+}
+
+pub fn Lanes.release(move l: Lanes) {
+    let Lanes { inbox, library, fast, words, streams, orders, lyric_ids } = move l
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move library)
+    std.sync.Channel.release(move fast)
+    std.sync.Channel.release(move words)
+    innertube.StreamLanes.release(move streams)
+    std.sync.Channel.release(move orders)
+    std.sync.Shared.release_with(move lyric_ids) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+pub fn Lanes.close(l: Lanes) {
+    std.sync.Channel.close(l.library)
+    std.sync.Channel.close(l.fast)
+    std.sync.Channel.close(l.words)
+    l.streams.close()
+    std.sync.Channel.close(l.orders)
+}
+
+pub fn Lanes.take(l: Lanes, move call: Call) {
+    if call is .Core(ask) && l.streams.takes(ask) { return }
+    if call is .Core(.FetchLyrics { .. }) { let _ = l.words.try_send(move call); return }
+    if call is .Core(.Search { .. }) | .Core(.FindClip { .. }) | .Mix { .. } { let _ = l.fast.try_send(move call); return }
+    let _ = l.library.try_send(move call)
+}
+
+pub fn Lanes.order(l: Lanes, move order: core.Order) { let _ = l.orders.try_send(.Order(move order)) }
+
+pub fn Lanes.session(l: Lanes, account: innertube.Account) {
+    l.streams.session(account)
+    let _ = l.fast.try_send(.Session(account.clone()))
+    let _ = l.library.try_send(.Session(account.clone()))
+}

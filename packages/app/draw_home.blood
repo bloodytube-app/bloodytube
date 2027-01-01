@@ -1,0 +1,50 @@
+namespace bloodytube
+
+priv enum Line {
+    Gap,
+    Head { title: str, note: str },
+    Pick { at: u64, item: core.Item },
+}
+
+priv fn home_lines(s: core.State) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let at = 0u64
+    for shelf in s.lib.shelves {
+        if !out.is_empty() { out.push(.Gap) }
+        out.push(.Head { title: shelf.title.clone(), note: shelf.note.clone() })
+        for item in shelf.items {
+            out.push(.Pick { at, item: item.clone() })
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn line_of(lines: Vec<Line>, selected: u64) -> u64 {
+    for i in 0..lines.len() {
+        if lines[i] is .Pick { at, .. } && at == selected { return i }
+    }
+    0
+}
+
+priv fn draw_head(mut v: tui.View<core.Msg>, title: str, note: str) {
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2, padding: tui.Insets { left: 2, right: 2 } }) { mut v =>
+        v.text_untrusted(title, tui.TextOptions { foreground: c_bright(), bold: true })
+        v.text_untrusted(note, tui.TextOptions { foreground: c_faint(), width: .Fill })
+    }
+}
+
+priv fn draw_line(mut v: tui.View<core.Msg>, s: core.State, line: Line) {
+    match line {
+        .Gap => v.spacer(.Fill, .Fixed { cells: 1 })
+        .Head { title, note } => draw_head(mut v, title, note)
+        .Pick { at, item: .Song(idx) } => draw_track_row(mut v, s, at, idx)
+        .Pick { at, item: .Card(card) } => draw_card_row(mut v, card, at == s.selected)
+    }
+}
+
+pub fn draw_home(mut v: tui.View<core.Msg>, s: core.State, cap: u64) {
+    let lines = home_lines(s)
+    let (first, end) = row_window(lines.len(), line_of(lines, s.selected), cap)
+    for i in first..end { draw_line(mut v, s, lines[i]) }
+}

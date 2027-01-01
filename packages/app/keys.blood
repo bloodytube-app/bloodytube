@@ -1,0 +1,133 @@
+namespace bloodytube
+
+priv fn drop_last(s: str) -> str {
+    if s.is_empty() { "" } else { s[0..std.text.prev_grapheme(s, s.len())].clone() }
+}
+
+priv fn append(s: str, code: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    let _ = out.push_scalar(code)
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn is_text(code: u32) -> bool {
+    let is_control = code < 32 || (code >= 127 && code < 160)
+    let is_special_key = code >= 0xE000 && code <= 0xF8FF
+    !is_control && !is_special_key
+}
+
+priv fn types_text(code: u32, mods: u8) -> bool {
+    let m = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    m == 0 && is_text(code)
+}
+
+priv fn handle_palette_key(s: core.State, code: u32, mods: u8) -> Option<core.Msg> {
+    let .Some(p) = s.palette else { return .None }
+    if code == terminal.KEY_ESCAPE { return .Some(.CloseOverlay) }
+    if code == terminal.KEY_ENTER { return .Some(.PaletteAccept) }
+    if code == terminal.KEY_UP { return .Some(.PaletteMove(-1)) }
+    if code == terminal.KEY_DOWN { return .Some(.PaletteMove(1)) }
+    handle_palette_edit(p.text, code, mods)
+}
+
+priv fn handle_palette_edit(text: str, code: u32, mods: u8) -> Option<core.Msg> {
+    if code == terminal.KEY_BACKSPACE {
+        return .Some(.PaletteInput(drop_last(text)))
+    }
+    if types_text(code, mods) {
+        return .Some(.PaletteInput(append(text, code)))
+    }
+    .None
+}
+
+priv fn handle_search_key(s: core.State, code: u32, mods: u8) -> Option<core.Msg> {
+    if code == terminal.KEY_ESCAPE { return .Some(.CloseOverlay) }
+    if code == terminal.KEY_ENTER { return .Some(.SubmitSearch(s.query.clone())) }
+    if code == terminal.KEY_BACKSPACE {
+        return .Some(.SearchInput(drop_last(s.query)))
+    }
+    if types_text(code, mods) {
+        return .Some(.SearchInput(append(s.query, code)))
+    }
+    .None
+}
+
+priv fn match_move_key(code: u32) -> Option<core.Msg> {
+    if code == terminal.KEY_DOWN || code == 'j' { return .Some(.MoveSelection(1)) }
+    if code == terminal.KEY_UP || code == 'k' { return .Some(.MoveSelection(-1)) }
+    if code == terminal.KEY_ENTER { return .Some(.ActivateSelected) }
+    .None
+}
+
+priv fn match_page_key(code: u32) -> Option<core.Msg> {
+    if code == '1' { return .Some(.Go(.Home)) }
+    if code == '3' { return .Some(.Go(.Liked)) }
+    .None
+}
+
+priv fn match_nav_key(code: u32) -> Option<core.Msg> {
+    if match_move_key(code) is .Some(m) { return .Some(m) }
+    match_page_key(code)
+}
+
+priv fn match_transport_key(code: u32) -> Option<core.Msg> {
+    if code == ' ' { return .Some(.TogglePlay) }
+    if code == 'n' { return .Some(.Next) }
+    if code == 'p' { return .Some(.Prev) }
+    if code == terminal.KEY_LEFT { return .Some(.SeekBy(-5)) }
+    if code == terminal.KEY_RIGHT { return .Some(.SeekBy(5)) }
+    .None
+}
+
+priv fn match_vol_key(code: u32) -> Option<core.Msg> {
+    if code == '+' || code == '=' { return .Some(.VolumeBy(5)) }
+    if code == '-' { return .Some(.VolumeBy(-5)) }
+    if code == 'm' { return .Some(.ToggleMute) }
+    .None
+}
+
+priv fn match_control_key(code: u32) -> Option<core.Msg> {
+    if match_vol_key(code) is .Some(m) { return .Some(m) }
+    if code == 's' { return .Some(.ToggleShuffle) }
+    if code == 'r' { return .Some(.CycleRepeat) }
+    .None
+}
+
+priv fn match_panel_key(code: u32) -> Option<core.Msg> {
+    if code == '/' { return .Some(.OpenSearch) }
+    if code == 'b' { return .Some(.ToggleSidebar) }
+    if code == 'P' { return .Some(.ToggleDrawer(.Now)) }
+    if code == 'Q' { return .Some(.ToggleDrawer(.Queue)) }
+    if code == 'L' { return .Some(.ToggleDrawer(.Lyrics)) }
+    .None
+}
+
+priv fn match_misc_key(code: u32) -> Option<core.Msg> {
+    if code == 'f' { return .Some(.ToggleLikeNow) }
+    if code == 'F' { return .Some(.ToggleLikeSelected) }
+    if code == 'a' { return .Some(.QueueSelected) }
+    if code == 'q' { return .Some(.Quit) }
+    if code == terminal.KEY_ESCAPE { return .Some(.CloseOverlay) }
+    .None
+}
+
+priv fn match_normal_key(code: u32) -> Option<core.Msg> {
+    if match_nav_key(code) is .Some(m) { return .Some(m) }
+    if match_transport_key(code) is .Some(m) { return .Some(m) }
+    if match_control_key(code) is .Some(m) { return .Some(m) }
+    if match_panel_key(code) is .Some(m) { return .Some(m) }
+    match_misc_key(code)
+}
+
+pub fn map_event(s: core.State, ev: terminal.Event) -> Option<core.Msg> {
+    if tui.matches_chord(tui.chord('k', terminal.MOD_CTRL), ev) {
+        return .Some(.OpenPalette)
+    }
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if s.palette is .Some(_) { return handle_palette_key(s, code, mods) }
+    if s.search_editing { return handle_search_key(s, code, mods) }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .None }
+    match_normal_key(code)
+}

@@ -1,0 +1,233 @@
+namespace lanes
+
+pub shareable service Front {
+    fn ring();
+    fn seen() -> bool;
+}
+
+priv fn tell(inbox: std.sync.Channel<core.Msg>, move msg: core.Msg) needs { Front } {
+    let _ = inbox.try_send(move msg)
+    Front.ring()
+}
+
+priv fn tell_all(msgs: Vec<core.Msg>, inbox: std.sync.Channel<core.Msg>) needs { Front } {
+    for msg in msgs { tell(inbox, msg.clone()) }
+}
+
+priv fn with_warning(move msg: core.Msg, e: innertube.Error) -> Vec<core.Msg> {
+    let news = [move msg]
+    for note in e.warning() { news.push(note.clone()) }
+    news
+}
+
+priv fn run_search(query: str) -> Vec<core.Msg> needs { http.Client } {
+    match try innertube.search_songs(query) {
+        .Ok(tracks) => [.SearchLoaded { query: query.clone(), tracks }]
+        .Err(e) => with_warning(.SearchFailed(query.clone()), e)
+    }
+}
+
+priv fn run_clip(track: core.Track) -> core.Msg needs { http.Client } {
+    match try innertube.find_clip(track) {
+        .Ok(clip) => .ClipFound { song: track.id.clone(), clip }
+        .Err(_) => .ClipFailed(track.id.clone())
+    }
+}
+
+priv const LYRIC_ID_CAP: u64 = 64
+
+priv fn lookup_lyric_id(cache: std.sync.Shared<std.sync.Mutex<Map<str, str>>>, id: str) -> str {
+    std.sync.Shared.with_mutex<Map<str, str>, str>(cache, { (mut m: Map<str, str>) -> str =>
+        m.lookup(id) ?? ""
+    })
+}
+
+priv fn trim_lyric_ids(mut m: Map<str, str>) {
+    if m.len() < LYRIC_ID_CAP { return }
+    for k in m.keys_view() {
+        let _ = m.shift_remove(k.clone())
+        return
+    }
+}
+
+priv fn store_lyric_id(cache: std.sync.Shared<std.sync.Mutex<Map<str, str>>>, id: str, browse_id: str) {
+    if browse_id.is_empty() { return }
+    std.sync.Shared.with_mutex<Map<str, str>, ()>(cache, { (mut m: Map<str, str>) -> () =>
+        let _ = m.shift_remove(id)
+        trim_lyric_ids(mut m)
+        m.insert(id.clone(), browse_id.clone())
+    })
+}
+
+priv fn run_lyrics(id: str, lyric_ids: std.sync.Shared<std.sync.Mutex<Map<str, str>>>) -> Vec<core.Msg> needs { http.Client } {
+    let browse_id = lookup_lyric_id(lyric_ids, id)
+    let found = if browse_id.is_empty() { try innertube.fetch_lyrics(id) } else { try innertube.fetch_lyrics_by_id(id, browse_id) }
+    match move found {
+        .Ok(result) => [.LyricsLoaded { result }]
+        .Err(e) => with_warning(.LyricsLoaded { result: core.LyricsResult { video_id: id.clone(), source: "none" } }, e)
+    }
+}
+
+priv fn run_next(id: str, lyric_ids: std.sync.Shared<std.sync.Mutex<Map<str, str>>>) -> Vec<core.Msg> needs { http.Client } {
+    match try innertube.fetch_next(id) {
+        .Ok(next) => {
+            store_lyric_id(lyric_ids, id, next.lyrics_browse_id)
+            if next.queue_broken { return innertube.change_in(innertube.NEXT_PART).warning() }
+            [.NextLoaded { video_id: id.clone(), tracks: next.tracks }]
+        }
+        .Err(e) => e.warning()
+    }
+}
+
+pub fn stream_worker(lock: innertube.Lock, lane: innertube.StreamQueue, greet: bool, inbox: std.sync.Channel<core.Msg>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, innertube.JscUnlock, innertube.SixLine, Front } {
+    let desk = innertube.Desk { lock: lock.clone() }
+    if greet { lane.greet(mut desk) }
+    while lane.next(mut desk) is .Some(news) {
+        for msg in news { tell(inbox, msg.clone()) }
+    }
+}
+
+pub fn words_worker(l: Lanes) needs { http.Client, Front } {
+    while (try l.words.recv()).ok() is .Some(first) {
+        let waiting: Vec<Call> = [move first]
+        let _ = l.words.drain(mut waiting)
+        if waiting[waiting.len() - 1] is .Core(.FetchLyrics { video_id }) { tell_all(run_lyrics(video_id, l.lyric_ids), l.inbox) }
+    }
+}
+
+priv fn next_call(calls: std.sync.Channel<Call>, resting: bool) -> Result<Call, std.sync.TryRecvError> {
+    if !resting { return calls.try_recv() }
+    if (try calls.recv()).ok() is .Some(call) { .Ok(move call) } else { .Err(.Closed) }
+}
+
+priv fn Call.replaces(c: Call, old: Call) -> bool {
+    c == old || (c is .Core(.Search { .. }) && old is .Core(.Search { .. }))
+}
+
+priv fn pick_fast(mut mixes: MixDesk, move waiting: Vec<Call>) -> Vec<Call> {
+    let picked: Vec<Call> = []
+    for call in move waiting {
+        if call is .Session(account) {
+            mixes.seat(account)
+        } else {
+            picked = [old.clone() for old in picked if !call.replaces(old)]
+            picked.push(move call)
+        }
+    }
+    picked
+}
+
+priv fn run_fast(mut mixes: MixDesk, call: Call, inbox: std.sync.Channel<core.Msg>) needs { http.Client, std.sys.Clock, std.sys.Fs, Front } {
+    match call {
+        .Core(.Search { query }) => tell_all(run_search(query), inbox)
+        .Core(.FindClip { track }) => tell(inbox, run_clip(track))
+        .Mix { id } => {
+            for msg in mixes.open(id) { tell(inbox, msg.clone()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn flush_fast(mut mixes: MixDesk, first: Call, l: Lanes) needs { http.Client, std.sys.Clock, std.sys.Fs, Front } {
+    let waiting: Vec<Call> = [first.clone()]
+    let _ = l.fast.drain(mut waiting)
+    for call in pick_fast(mut mixes, move waiting) { run_fast(mut mixes, call, l.inbox) }
+}
+
+pub fn fast_worker(dir: str, l: Lanes) needs { http.Client, std.sys.Clock, std.sys.Fs, Front } {
+    let mixes = MixDesk { dir: dir.clone() }
+    while true {
+        match next_call(l.fast, mixes.resting()) {
+            .Ok(first) => flush_fast(mut mixes, first, l)
+            .Err(.Empty) => tell_all(mixes.turn_page(), l.inbox)
+            .Err(.Closed) => break
+        }
+    }
+}
+
+priv fn run_library(account: innertube.Account) -> core.Msg needs { http.Client, std.sys.Clock } {
+    if !account.signed_in() { return .LibraryLoaded { cards: [] } }
+    match try innertube.fetch_library(account) {
+        .Ok(cards) => .LibraryLoaded { cards }
+        .Err(e) => .NetworkError { detail: e.explain("Your YouTube Music library would not load") }
+    }
+}
+
+priv fn run_profile(account: innertube.Account) -> Vec<core.Msg> needs { http.Client, std.sys.Clock } {
+    if !account.signed_in() { return [] }
+    match try innertube.fetch_profile(account) {
+        .Ok(profile) => [.ProfileFound(profile)]
+        .Err(e) => e.warning()
+    }
+}
+
+priv fn run_channels(account: innertube.Account) -> Vec<core.Msg> needs { http.Client, std.sys.Clock } {
+    if !account.signed_in() { return [] }
+    match try innertube.fetch_channels(account) {
+        .Ok(channels) => [.ChannelsFound(channels)]
+        .Err(e) => e.warning()
+    }
+}
+
+struct Shelfman {
+    home: HomeDesk = HomeDesk {}
+    owes_profile: bool = false
+    owes_library: bool = false
+    owes_channels: bool = false
+}
+
+fn Shelfman.resting(k: Shelfman) -> bool { k.home.resting() && !k.owes_profile && !k.owes_library && !k.owes_channels }
+
+fn Shelfman.seat(mut k: Shelfman, account: innertube.Account) -> Vec<core.Msg> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    if k.home.account.cookie != account.cookie { k.owes_channels = true }
+    k.home.account = account.clone()
+    k.owes_profile = true
+    k.owes_library = true
+    k.home.open("")
+}
+
+priv fn Shelfman.take(mut k: Shelfman, call: Call, lyric_ids: std.sync.Shared<std.sync.Mutex<Map<str, str>>>) -> Vec<core.Msg> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    match call {
+        .Core(.LoadHome { mood }) => k.home.open(mood)
+        .Core(.FetchNext { video_id }) => run_next(video_id, lyric_ids)
+        .Session(account) => k.seat(account)
+        _ => []
+    }
+}
+
+fn Shelfman.turn_page(mut k: Shelfman) -> Vec<core.Msg> needs { http.Client, std.sys.Clock } {
+    if k.owes_profile {
+        k.owes_profile = false
+        return run_profile(k.home.account)
+    }
+    if k.owes_library {
+        k.owes_library = false
+        return [run_library(k.home.account)]
+    }
+    if k.owes_channels {
+        k.owes_channels = false
+        return run_channels(k.home.account)
+    }
+    k.home.turn_page()
+}
+
+priv fn account_of(call: Call) -> Option<core.Msg> {
+    let .Session(account) = call else { return .None }
+    .Some(.AccountChanged(if account.signed_in() { .In } else { .Out }))
+}
+
+priv fn step_library(mut man: Shelfman, call: Call, l: Lanes) needs { http.Client, std.sys.Clock, std.sys.Fs, Front } {
+    if account_of(call) is .Some(news) { tell(l.inbox, news.clone()) }
+    tell_all(man.take(call, l.lyric_ids), l.inbox)
+}
+
+pub fn library_worker(dir: str, l: Lanes) needs { http.Client, std.sys.Clock, std.sys.Fs, Front } {
+    let man = Shelfman { home: HomeDesk { dir: dir.clone() } }
+    while true {
+        match next_call(l.library, man.resting()) {
+            .Ok(call) => step_library(mut man, call, l)
+            .Err(.Empty) => tell_all(man.turn_page(), l.inbox)
+            .Err(.Closed) => break
+        }
+    }
+}

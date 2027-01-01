@@ -1,0 +1,121 @@
+namespace lanes
+
+pub enum SoundCall {
+    Order(core.Order),
+    Wake,
+}
+
+priv fn status_of(st: audio.EngineState) -> core.PlayStatus {
+    let table: [(audio.EngineState, core.PlayStatus); 5] = [(.Loading, .Loading), (.Playing, .Playing), (.Paused, .Paused), (.Ended, .Ended), (.Failed, .Failed)]
+    for (from, to) in table { if from == st { return to } }
+    .Stopped
+}
+
+priv fn obey(p: audio.Player, order: core.Order, track: u64) needs { audio.Native } {
+    match order {
+        .PlayUrl { url, user_agent, .. } => { let _ = p.load(url, user_agent) }
+        .SetPaused(on) => p.set_paused(on)
+        .Stop => p.stop()
+        .Prepare { take, url, user_agent } => p.prepare(take, url, user_agent)
+        .Unprepare => p.prepare(0, "", "")
+        .SeekMs(ms) => p.seek_ms(track, ms)
+        .SetVolume { volume, muted } => p.set_volume(volume, muted)
+        .SetSpeed(percent) => p.set_speed(percent)
+    }
+}
+
+priv const UNSEEN_S: u64 = 20
+priv const TURNED_MS: u64 = 250
+
+pub struct Heard { pub take: u64 = 0, pub track: u64 = 0, pub state: audio.EngineState = .Stopped, pub second: u64 = 0, pub held: bool = false, pub speed: u32 = 100, pub turned: u64 = 0 }
+
+pub fn Heard.follow(mut h: Heard, order: core.Order) {
+    match order {
+        .PlayUrl { take, .. } => h = Heard { take, speed: h.speed }
+        .SetSpeed(percent) => {
+            h.speed = std.num.clamp(percent, 25, 200)
+            h.turned = 2
+        }
+        .SetPaused(on) => h.held = on
+        _ => {}
+    }
+}
+
+pub fn Heard.hear(mut h: Heard, track: u64) -> bool {
+    if track == h.track { return false }
+    h.track = track
+    h.take = track
+    true
+}
+
+pub fn Heard.busy(h: Heard) -> bool { h.state == .Playing || h.state == .Loading || (h.state == .Paused && !h.held) }
+
+pub fn Heard.tells(h: Heard, state: audio.EngineState, second: u64, seen: bool) -> bool {
+    if state != h.state || second < h.second { return true }
+    second >= h.second + if seen { 1 } else { UNSEEN_S }
+}
+
+fn Heard.report(mut h: Heard, snap: audio.Snapshot, seen: bool, inbox: std.sync.Channel<core.Msg>) needs { Front } {
+    let second = snap.pos_ms / 1000
+    let moved = h.hear(snap.track)
+    if !moved && h.turned == 0 && !h.tells(snap.state, second, seen) { return }
+    h.turned = std.num.max(h.turned, 1) - 1
+    h.state = snap.state
+    h.second = second
+    if snap.trouble() is .Some(detail) { return tell(inbox, .AudioError { take: h.take, pos_ms: snap.pos_ms, detail }) }
+    tell(inbox, .AudioTick { take: h.take, status: status_of(snap.state), pos_ms: snap.pos_ms, dur_ms: snap.dur_ms })
+}
+
+priv fn Heard.real_ms(h: Heard, song_ms: u64) -> u64 { song_ms * 100 / h.speed.to_u64() }
+
+fn audio_patience(h: Heard, snap: audio.Snapshot, seen: bool) -> u64 {
+    if !h.busy() { return 3_600_000_000_000 }
+    if snap.state != .Playing { return 500_000_000 }
+    if h.turned > 0 { return TURNED_MS * 1_000_000 }
+    if !seen { return h.real_ms(UNSEEN_S * 1_000) * 1_000_000 }
+    let rem = h.real_ms(1000 - (snap.pos_ms % 1000)) + 10
+    std.num.clamp(rem, 50, 1000) * 1_000_000
+}
+
+priv fn watch_audio(handle: audio.Handle, orders: std.sync.Channel<SoundCall>) needs { audio.Native } {
+    let seq = handle.state_seq()
+    while true {
+        let next = handle.wait_change(seq)
+        if next == 0 { break }
+        seq = next
+        let _ = orders.try_send(.Wake)
+    }
+}
+
+priv fn apply_call(mut heard: Heard, p: audio.Player, call: SoundCall) needs { audio.Native } {
+    let .Order(order) = call else { return }
+    heard.follow(order)
+    obey(p, order, heard.track)
+}
+
+priv fn run_audio_loop(p: audio.Player, l: Lanes) needs { audio.Native, Front } {
+    let heard = Heard {}
+    let snap = p.snapshot()
+    while true {
+        let patience = audio_patience(heard, snap, Front.seen())
+        match l.orders.recv_timeout(patience) {
+            .Ok(call) => apply_call(mut heard, p, call)
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+        snap = p.snapshot()
+        heard.report(snap, Front.seen(), l.inbox)
+    }
+}
+
+pub fn audio_worker(null_output: bool, l: Lanes) needs { audio.Native, Front, std.tasks.Tasks } {
+    let .Some(p) = audio.Player.open(null_output) else { return }
+    defer audio.Player.close(move p)
+    let handle = p.handle()
+    scope {
+        let watcher = fork { watch_audio(handle, l.orders) }
+        run_audio_loop(p, l)
+        p.unwatch()
+        let _ = watcher.join()
+    }
+}

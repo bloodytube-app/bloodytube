@@ -1,0 +1,33 @@
+namespace film
+
+@derive(Copy, Eq, Show)
+pub struct Cue {
+    pub paused: bool = false
+    pub holding: bool = true
+    pub silent: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble { None, Lost, Broken }
+
+priv fn Cue.sound_is_ready(c: Cue, sound: audio.EngineState) -> bool { c.silent || !(sound is .Loading | .Stopped) }
+
+pub fn Cue.follow(mut c: Cue, look: video.Look, sound: audio.EngineState) {
+    if c.holding {
+        c.holding = !(look.ready && c.sound_is_ready(sound))
+    } else {
+        c.holding = look.starved
+    }
+}
+
+pub fn Cue.rests(c: Cue) -> bool { c.paused || c.holding }
+
+pub fn Cue.runs_alone(c: Cue, sound: audio.EngineState) -> bool { c.silent || sound == .Ended }
+
+pub fn Cue.is_over(c: Cue, look: video.Look, sound: audio.EngineState) -> bool { look.over && c.runs_alone(sound) }
+
+pub fn trouble_of(look: video.Look, sound: audio.Snapshot) -> Trouble {
+    if look.failure == .Decode || (sound.state == .Failed && sound.failure != .Network) { return .Broken }
+    if look.failure == .Network || sound.state == .Failed { return .Lost }
+    .None
+}

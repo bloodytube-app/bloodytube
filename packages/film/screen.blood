@@ -1,0 +1,83 @@
+namespace film
+
+@derive(Eq, Show, Copy)
+enum Msg { Quit, Pause, Skip { by_ms: i64 }, To { part: u64 } }
+
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1u32 }
+priv const PARTS: u64 = 60
+priv const BAR_HIGH: f32 = 34.0
+priv const TEXT: u32 = 0xf6f0f0
+priv const BLOOD: u32 = 0xe0122f
+priv const TRACK: u32 = 0x3a3032
+
+struct Screen {
+    asked: Vec<Msg> = []
+    wide: u64 = 0
+    high: u64 = 0
+    place_ms: u64 = 0
+    length_ms: u64 = 0
+    note: str = ""
+}
+
+fn fit(room_w: f32, room_h: f32, wide: u64, high: u64) -> ui.Size {
+    let shape = wide.to_f32() / std.num.max(high, 1).to_f32()
+    if room_w / shape <= room_h { ui.Size { w: room_w, h: room_w / shape } } else { ui.Size { w: room_h * shape, h: room_h } }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn clock_text(ms: u64) -> str {
+    let s = ms / 1000
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+
+priv fn keys(mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+    v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Pause)
+    v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Skip { by_ms: -10_000 })
+    v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Skip { by_ms: 10_000 })
+}
+
+priv fn draw_track(s: Screen, mut v: ui.View<Msg>) {
+    let done = if s.length_ms == 0 { 0 } else { s.place_ms * PARTS / s.length_ms }
+    v.row("track", ui.Box { h: .Fixed { pt: 14.0 }, align: .Center }) { v =>
+        for i in 0..PARTS {
+            let ink = ui.Color.from_rgb(if i < done { BLOOD } else { TRACK }, 1.0)
+            let fill = v.style(ui.Style { bg: .Some(ink) })
+            v.row_at("part", i, ui.Box { h: .Fixed { pt: 14.0 }, align: .Center }) { v =>
+                v.on_click(Msg.To { part: i })
+                v.row("ink", ui.Box { h: .Fixed { pt: 4.0 }, style: fill }) { _ => }
+            }
+        }
+    }
+}
+
+priv fn draw_bar(s: Screen, mut v: ui.View<Msg>) {
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR_HIGH }, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { v =>
+        let words = v.style(ui.Style { color: .Some(ui.Color.from_rgb(TEXT, 1.0)) })
+        v.text("time", "${clock_text(s.place_ms)} / ${clock_text(s.length_ms)}", words)
+        draw_track(s, mut v)
+        if !s.note.is_empty() { v.text("note", s.note, words) }
+    }
+}
+
+fn draw(s: Screen, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) })
+    let room = std.num.max(v.height() - BAR_HIGH, 1.0)
+    let size = fit(v.width(), room, s.wide, s.high)
+    v.col("root", ui.Box { h: .Fill, style: back }) { v =>
+        keys(mut v)
+        v.col("stage", ui.Box { h: .Fixed { pt: room }, align: .Center, justify: .Center }) { v =>
+            v.on_click(Msg.Pause)
+            if s.wide > 0 { v.image("video", size, ui.ImageId.external(SLOT)) }
+        }
+        draw_bar(s, mut v)
+    }
+}
+
+fn on(mut s: Screen, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Quit { cmds.quit() } else { s.asked.push(msg) }
+    cmds
+}
+
+fn Screen.target_of(s: Screen, part: u64) -> u64 { s.length_ms * part / PARTS }

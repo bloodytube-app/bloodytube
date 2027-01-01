@@ -1,0 +1,397 @@
+namespace gui
+
+priv const COVER_HANDS: u64 = 6
+priv const COVERS_KEPT: u64 = 2_000
+priv const PULL_NAP_MS: u64 = 8
+
+struct Lines {
+    lanes: lanes.Lanes
+    doors: std.sync.Channel<Errand>
+    chores: std.sync.Channel<Errand>
+    updates: std.sync.Channel<UpdateNews>
+    likes: std.sync.Channel<lanes.Call>
+    tube_asks: std.sync.Channel<TubeAsk>
+    tube_news: std.sync.Channel<TubeNews>
+    finds: std.sync.Channel<str>
+    hint_asks: std.sync.Channel<str>
+    hint_news: std.sync.Channel<HintNews>
+    saves: SaveLine
+    wants: std.sync.Channel<Want>
+    stock: std.sync.Channel<Want>
+    painted: std.sync.Channel<Painted>
+    art_wants: std.sync.Channel<Want>
+    art: std.sync.Channel<Painted>
+    cover_gate: CoverGate
+    booth: Booth
+    wake: Wake
+}
+
+fn Lines.open(k: Launch) -> Lines needs { std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, video.Chip } {
+    Lines {
+        lanes: lanes.Lanes.open()
+        doors: std.sync.Channel.unbounded()
+        chores: std.sync.Channel.unbounded()
+        updates: std.sync.Channel.unbounded()
+        likes: std.sync.Channel.unbounded()
+        tube_asks: std.sync.Channel.unbounded()
+        tube_news: std.sync.Channel.unbounded()
+        finds: std.sync.Channel.unbounded()
+        hint_asks: std.sync.Channel.unbounded()
+        hint_news: std.sync.Channel.unbounded()
+        saves: SaveLine.open()
+        wants: std.sync.Channel.unbounded()
+        stock: std.sync.Channel.unbounded()
+        painted: std.sync.Channel.unbounded()
+        art_wants: std.sync.Channel.unbounded()
+        art: std.sync.Channel.unbounded()
+        cover_gate: CoverGate.new()
+        booth: Booth.open(k)
+        wake: Wake.open()
+    }
+}
+
+fn Lines.release(move l: Lines) {
+    let Lines { lanes: shared, doors, chores, updates, likes, tube_asks, tube_news, finds, hint_asks, hint_news, saves, wants, stock, painted, art_wants, art, cover_gate, booth, .. } = move l
+    lanes.Lanes.release(move shared)
+    std.sync.Channel.release(move doors)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move updates)
+    std.sync.Channel.release(move likes)
+    std.sync.Channel.release(move tube_asks)
+    std.sync.Channel.release(move tube_news)
+    std.sync.Channel.release(move finds)
+    std.sync.Channel.release(move hint_asks)
+    std.sync.Channel.release(move hint_news)
+    saves.release()
+    std.sync.Channel.release(move wants)
+    std.sync.Channel.release(move stock)
+    std.sync.Channel.release(move painted)
+    std.sync.Channel.release(move art_wants)
+    std.sync.Channel.release(move art)
+    cover_gate.release()
+    booth.release()
+}
+
+priv fn Lines.hang_up(l: Lines) needs { std.sys.Clock, video.Chip } {
+    l.lanes.close()
+    l.booth.deck.hang_up()
+    std.sync.Channel.close(l.booth.asks)
+    std.sync.Channel.close(l.doors)
+    std.sync.Channel.close(l.chores)
+    std.sync.Channel.close(l.likes)
+    std.sync.Channel.close(l.finds)
+    std.sync.Channel.close(l.hint_asks)
+    std.sync.Channel.close(l.saves.orders)
+    l.saves.turn.store(std.u64.MAX, .Release)
+    std.sync.Channel.close(l.wants)
+    std.sync.Channel.close(l.stock)
+    std.sync.Channel.close(l.tube_asks)
+    std.sync.Channel.close(l.art_wants)
+}
+
+priv fn Lines.ask(l: Lines, move ask: core.Ask) {
+    if ask is .LoadLikes { .. } | .Rate { .. } { let _ = l.likes.try_send(.Core(move ask)); return }
+    if ask is .Search { query } { let _ = l.finds.try_send(query.clone()) }
+    l.lanes.take(.Core(move ask))
+}
+
+fn Lines.hand_out(l: Lines, move errand: Errand) {
+    match move errand {
+        .Core(ask) => l.ask(move ask)
+        .Mix { id } => l.lanes.take(.Mix { id })
+        .Update(chore) => { let _ = l.chores.try_send(.Update(chore)) }
+        door => { let _ = l.doors.try_send(move door) }
+    }
+}
+
+fn Lines.admit(l: Lines, account: innertube.Account) {
+    let _ = l.likes.try_send(.Session(account.clone()))
+    let _ = l.tube_asks.try_send(TubeAsk { slot: .Act, turn: 0, want: .Session(account.clone()) })
+    l.lanes.session(account)
+}
+
+priv fn Lines.pass(l: Lines, mut s: State) {
+    let errands = std.mem.replace(mut s.errands, [])
+    for errand in move errands { l.hand_out(move errand) }
+    let orders = std.mem.replace(mut s.core.orders, [])
+    for order in move orders { l.lanes.order(move order) }
+    let looks = std.mem.replace(mut s.tube.asks, [])
+    for ask in move looks { let _ = l.tube_asks.try_send(move ask) }
+    let typed = std.mem.replace(mut s.hints.ask, "")
+    if !typed.is_empty() { let _ = l.hint_asks.try_send(move typed) }
+    l.pass_saves(mut s)
+}
+
+priv fn Lines.pass_saves(l: Lines, mut s: State) {
+    if s.saves.orders.is_empty() { return }
+    l.saves.turn.store(s.saves.turn, .Release)
+    let orders = std.mem.replace(mut s.saves.orders, [])
+    for order in move orders { let _ = l.saves.orders.try_send(move order) }
+}
+
+priv fn Lines.heed_saves(l: Lines, mut s: State) {
+    let news: Vec<SaveNews> = []
+    let _ = l.saves.news.drain(mut news)
+    for x in news { s.hear_saves(x) }
+}
+
+priv fn Lines.heed_updates(l: Lines, mut s: State) {
+    let news: Vec<UpdateNews> = []
+    let _ = l.updates.drain(mut news)
+    for x in news { s.heed_update(x) }
+}
+
+priv fn Lines.heed_tube(l: Lines, mut s: State) {
+    let news: Vec<TubeNews> = []
+    let _ = l.tube_news.drain(mut news)
+    for x in move news { s.hear_tube(move x) }
+    let hints: Vec<HintNews> = []
+    let _ = l.hint_news.drain(mut hints)
+    for x in hints { s.hear_hints(x) }
+}
+
+priv fn Lines.pump(l: Lines, mut s: State, mut cmds: ui.Cmds<Msg>) needs { NowCenter, std.os.Libc } {
+    l.wake.hush()
+    let was = s.core.toast.clone()
+    let news: Vec<core.Msg> = []
+    let _ = l.lanes.inbox.drain(mut news)
+    for msg in move news {
+        for want in covers_ahead(msg, s.scale) { let _ = l.stock.try_send(want.clone()) }
+        hear(mut s, move msg)
+    }
+    l.heed_updates(mut s)
+    l.heed_tube(mut s)
+    l.heed_saves(mut s)
+    for order in take_remotes() { s.heed(order) }
+    l.frame_art(mut s)
+    settle_toast(mut s, was, mut cmds)
+    s.carry_on(mut cmds)
+}
+
+priv fn Lines.turn(l: Lines, mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut ear: audio.Ear, save: str) needs { audio.Native, NowCenter, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    s.now_ns = std.sys.Clock.now()
+    s.core.wall_s = std.time.wall_ns().to_u64() / 1_000_000_000
+    if msg is .Frame && s.listens() { s.record.beat = ear.hear() }
+    if msg is .Pump { l.pump(mut s, mut cmds) } else { on(mut s, move msg, mut cmds) }
+    s.keep_dripping(mut cmds)
+    let was = s.core.toast.clone()
+    s.core.keep_likes(save)
+    s.tube.save(save)
+    s.saves.keep(save)
+    settle_toast(mut s, was, mut cmds)
+    l.pass(mut s)
+    l.publish(mut s)
+}
+
+priv fn Lines.frame_art(l: Lines, mut s: State) needs { NowCenter } {
+    let news: Vec<Painted> = []
+    let _ = l.art.drain(mut news)
+    for p in news { if s.deck.accept(p) { NowCenter.art(p.pixels.view_of(), p.want.side); s.keep_face(p) } }
+}
+
+priv fn Lines.publish(l: Lines, mut s: State) needs { NowCenter } {
+    let was = s.deck.cover.clone()
+    let .Some(face) = s.announce() else { return }
+    if s.deck.cover != was { l.change_art(s.deck.cover) }
+    show_face(face)
+}
+
+priv fn Lines.change_art(l: Lines, cover: str) needs { NowCenter } {
+    NowCenter.art([], 0)
+    let stale: Vec<Want> = []
+    let _ = l.art_wants.drain(mut stale)
+    if !cover.is_empty() { let _ = l.art_wants.try_send(want_of(cover, .Big, 2.0)) }
+}
+
+priv fn Lines.hang_pictures(l: Lines, mut sh: ui.Window, mut look: Covers) -> bool needs { ui.WindowHost } {
+    let news: Vec<Painted> = []
+    let any = l.painted.drain(mut news) > 0
+    let hung = false
+    for p in move news {
+        let Painted { want, pixels, tint } = move p
+        look.landed()
+        if want.grade == .Moving {
+            look.bring(move want, move pixels)
+        } else if pixels.is_empty() {
+            look.missing(move want)
+        } else if !look.has(want) {
+            look.put(want.clone(), sh.upload_image(pixels, want.side.to_u64(), want.tall().to_u64()), tint)
+            hung = true
+        }
+    }
+    if hung { look.forget_missing() }
+    for gone in look.trim() { sh.release_image(gone) }
+    for want in look.send_out(COVER_HANDS + 2) { let _ = l.wants.try_send(want.clone()) }
+    any
+}
+
+pub struct Launch {
+    pub cache: str = ""
+    pub fixtures: str = ""
+    pub fonts: str = ""
+    pub save: str = ""
+    pub helper: str = ""
+    pub unlocker: str = ""
+    pub updater: str = ""
+    pub player: str = ""
+    pub silent: bool = false
+    pub by_hand: bool = false
+    pub tallest: u64 = 2160
+}
+
+priv fn Launch.lock(k: Launch, patient: bool) -> innertube.Lock {
+    innertube.Lock { helper: k.unlocker.clone(), dir: k.player.clone(), patient }
+}
+
+priv fn note_visibility(l: Lines, mut s: State, mut was_seen: bool) needs { Glass, std.os.Libc } {
+    let seen = Glass.seen() != 0
+    if seen && !was_seen { let _ = l.lanes.orders.try_send(.Wake) }
+    s.wet.seen = Glass.main_seen() != 0
+    if s.drips() && !s.wet.ticking { l.wake.ring() }
+    was_seen = seen
+}
+
+priv fn release_stale(mut w: ui.Window, mut look: Covers, scale: f32) -> bool needs { ui.WindowHost } {
+    let gone = look.rescale(scale)
+    for id in gone { w.release_image(id) }
+    !gone.is_empty()
+}
+
+priv fn paint_window(mut w: ui.Window, l: Lines, mut look: Covers, scale: f32, dressed: bool) -> bool needs { ui.WindowHost } {
+    let changed = release_stale(mut w, mut look, scale)
+    if !dressed && w.font_features(DIGITS, "tnum") { changed = true }
+    if l.hang_pictures(mut w, mut look) { changed = true }
+    if upload_signs(mut w, mut look) { changed = true }
+    changed
+}
+
+priv fn copy_link(mut w: ui.Window, mut s: State) needs { ui.WindowHost } {
+    let link = std.mem.replace(mut s.tube.player.copy, "")
+    if !link.is_empty() && !w.clipboard_write(link) { s.core.toast = "The link could not be copied" }
+}
+
+priv fn sync_window(mut r: ui.app.Runner<Pane, Msg>, l: Lines, mut look: Covers, mut s: State, mut dressed: bool) needs { ui.WindowHost } {
+    let changed = false
+    let _ = r.with_window(Pane.Main) { mut w =>
+        changed = paint_window(mut w, l, mut look, s.scale, dressed)
+        copy_link(mut w, mut s)
+        if s.hang_face(mut w) { changed = true }
+        let _ = w.set_cursor(if look.over_edge.get() { .ResizeEW } else { .Default })
+    }
+    dressed = true
+    if changed { r.invalidate(Pane.Main) }
+}
+
+priv fn show_film(mut r: ui.app.Runner<Pane, Msg>, b: Booth, mut look: Covers, mut p: Projector, mut s: State, seen: bool) needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Clock, video.Chip } {
+    look.thin(s.prefs.low_memory || s.has_picture())
+    s.film.room = s.film_room()
+    b.deck.fit_window(s.film.room)
+    let was = s.film.lost
+    p.turn(b, mut s, seen)
+    carry_picture(mut r, b, mut p, mut s)
+    let changed = false
+    let _ = r.with_window(s.floating.at) { mut w => changed = p.show(b, mut w, mut s) }
+    if changed || s.film.lost != was { r.invalidate(s.floating.at) }
+}
+
+priv fn window_loop(mut s: State, l: Lines, launch: Launch) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, audio.Native, Glass, NowCenter, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    Glass.settle()
+    let show = Projector {}
+    s.calm = Glass.calm() != 0
+    let peek = Peeker {}
+    let opening = ui.Size.new(s.prefs.window_width.to_f32(), s.prefs.window_height.to_f32())
+    s.deck.live = NowCenter.open(l.wake.write) != 0
+    defer NowCenter.close()
+    let r = ui.app.Runner.open<Pane, Msg>()
+    defer r.close()
+    install_fonts(mut r, launch.fonts)
+    let look = Covers.new(1.0)
+    defer look.close()
+    let small = Covers.new(1.0)
+    defer small.close()
+    let dressed = false
+    let was_seen = false
+    let ear = audio.Ear.new()
+    let hears = false
+    while !s.core.quit {
+        note_visibility(l, mut s, mut was_seen)
+        r.set_idle_wait_ms(if s.floating.pulling { PULL_NAP_MS } else { std.num.min(show.nap_ms(l.booth), peek.nap_ms(std.sys.Clock.now())) })
+        let more = r.next(
+            mut s,
+            { s, mut sh => declare_windows(mut sh, s, opening, l.wake.read) },
+            { id, s, mut v => draw_pane(mut v, look, small, s, id) },
+            { mut s, move m, mut c => l.turn(mut s, move m, mut c, mut ear, launch.save) },
+        )
+        if !more || !r.is_open(Pane.Main) { break }
+        if s.listens() != hears { hears = !hears; audio.listen(hears) }
+        sync_window(mut r, l, mut look, mut s, mut dressed)
+        tend_float(mut r, mut s, mut small)
+        show_film(mut r, l.booth, mut look, mut show, mut s, was_seen)
+        show_peek(mut r, mut look, mut peek, mut s, s.wet.seen)
+    }
+    if dressed { 0 } else { 2 }
+}
+
+priv fn run_lanes(mut s: State, l: Lines, launch: Launch) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, std.sys.Host, std.sys.ProcSys, std.os.Libc, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, Glass, NowCenter, std.tasks.Tasks } {
+    let status: u8 = 0
+    provide { FromWindow(l.wake) } {
+        scope {
+            let library = fork { lanes.library_worker(launch.fixtures, l.lanes) }
+            let fast = fork { lanes.fast_worker(launch.fixtures, l.lanes) }
+            let streams = fork { lanes.stream_worker(launch.lock(false), l.lanes.streams.now, true, l.lanes.inbox) }
+            let ahead = fork { lanes.stream_worker(launch.lock(true), l.lanes.streams.ahead, false, l.lanes.inbox) }
+            let likes = fork { likes_worker(l.likes, l.lanes.inbox, l.wake) }
+            let finds = fork { lanes.catalog_worker(l.finds, l.lanes.inbox) }
+            let door = fork { account_worker(launch.helper, l) }
+            let upkeep = fork { update_worker(launch.updater, l) }
+            let words = fork { lanes.words_worker(l.lanes) }
+            let tubes = fork { tube_worker(l.tube_asks, l.tube_news, l.wake) }
+            let hints = fork { hints_worker(l.hint_asks, l.hint_news, l.wake) }
+            let saves = fork { save_worker(if launch.save.is_empty() { "" } else { "${launch.save}/saved" }, l.saves, l.wake) }
+            let films = fork { film_worker(l.booth.asks, l.booth.news, l.wake) }
+            let screen = fork { video.run_deck(l.booth.deck, l.booth.cores) }
+            let sound = fork { lanes.audio_worker(launch.silent, l.lanes) }
+            status = window_loop(mut s, l, launch)
+            l.hang_up()
+            status = s.core.save_on_quit(launch.save, status)
+            let _ = sound.join()
+            std.os.exit(status)
+            let _ = library.join()
+            let _ = fast.join()
+            let _ = streams.join()
+            let _ = ahead.join()
+            let _ = likes.join()
+            let _ = finds.join()
+            let _ = door.join()
+            let _ = upkeep.join()
+            let _ = words.join()
+            let _ = hints.join()
+            let _ = films.join()
+            let _ = saves.join()
+            let _ = tubes.join()
+            let _ = screen.join()
+        }
+    }
+    status
+}
+
+pub fn run_window(move s: State, launch: Launch) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, std.sys.Host, std.sys.ProcSys, std.os.Libc, http.Client, audio.Native, innertube.JscUnlock, innertube.SixLine, Glass, NowCenter, std.tasks.Tasks } {
+    Glass.keep_title_bar()
+    let l = Lines.open(launch)
+    defer l.release()
+    let status: u8 = 0
+    l.lanes.order(.SetVolume { volume: s.core.play.volume, muted: s.core.play.muted })
+    l.pass(mut s)
+    scope {
+        let cleaner = fork { tidy_covers(launch.cache, COVERS_KEPT) }
+        let painters = [fork { cover_worker(launch.fixtures, launch.cache, l.wants, l.painted, l.wake, l.cover_gate) } for _ in 0u64..COVER_HANDS]
+        let framer = fork { cover_worker(launch.fixtures, launch.cache, l.art_wants, l.art, l.wake, l.cover_gate) }
+        let stocker = fork { stock_worker(launch.cache, l.stock, l.cover_gate) }
+        status = run_lanes(mut s, l, launch)
+        let _ = cleaner.join()
+        for p in move painters { let _ = p.join() }
+        let _ = framer.join()
+        let _ = stocker.join()
+    }
+    status
+}

@@ -1,0 +1,17 @@
+namespace film
+
+priv const THRIFT: str = "MallocSpaceEfficient"
+
+priv fn words_of(program: str, args: Vec<str>) -> Vec<str> {
+    let out = [program.clone()]
+    for word in args { out.push(word.clone()) }
+    out
+}
+
+fn start_thrifty() needs { std.sys.Env, std.sys.ProcSys } {
+    if std.os.target() != .MacOs || std.sys.Env.var(THRIFT) is .Some(_) { return }
+    let .Some(name) = std.sys.Env.arg0_bytes() else { return }
+    let program = name.to_str() catch { std.Malformed { .. } => return }
+    let env = std.sys.Env.snapshot().set(THRIFT, "1") catch { std.Malformed { .. } => return }
+    let _ = try std.sys.exec_replace(program, words_of(program, std.os.args()), env)
+}

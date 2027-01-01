@@ -1,0 +1,46 @@
+namespace film
+
+priv const DNS_TTL_NS: u64 = 300_000_000_000
+priv const MAX_DECOMPRESS_BYTES: u64 = 8 * 1024 * 1024
+
+priv fn play_wish(move wish: Wish) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, audio.Native, http.Client, innertube.SixLine, std.sys.Host, std.mem.Arena, std.tasks.Tasks } {
+    let d = video.Deck.open(wish.by_hand)
+    let desk = Desk { id: wish.id.clone(), questions: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded() }
+    let hands = std.num.clamp(std.tasks.Tasks.width(), 2, 12)
+    let status: u8 = 0
+    scope {
+        let engine = fork { video.run_deck(d, hands) }
+        let resolver = fork { resolve_all(desk) }
+        status = run_stage(move wish, d, desk, std.tasks.Tasks.width())
+        d.hang_up()
+        std.sync.Channel.close(desk.questions)
+        let _ = engine.join()
+        std.tasks.scope_token().cancel()
+        let _ = resolver.join()
+    }
+    let Desk { questions, answers, .. } = move desk
+    std.sync.Channel.release(move questions)
+    std.sync.Channel.release(move answers)
+    video.Deck.release(move d)
+    status
+}
+
+priv fn start(args: Vec<str>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, audio.Native, http.Client, innertube.SixLine, std.sys.Host, std.mem.Arena, std.tasks.Tasks } {
+    let .Some(wish) = read_wish(args) else {
+        std.sys.Stdio.eprintln("usage: film <YouTube id or link> [--tall 1080] [--mute] [--soft] [--for <s>] [--do <s>:seek:<s>] [--do <s>:pause] [--do <s>:resume] [--do <s>:speed:<percent>]")
+        return 1
+    }
+    play_wish(move wish)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } { start_thrifty() }
+    let dns_key = std.crypto.SipKey.from_bytes([0x62u8, 0x6c, 0x6f, 0x6f, 0x64, 0x66, 0x69, 0x6c, 0x6d, 0x30, 0x32, 0x36, 0x66, 0x61, 0x73, 0x74])
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost, ui.MacUnsafeHost, video.Chip, audio.Native, tls.Unaudited, innertube.SixLine.Live, std.mem.Arena } {
+        provide { http.HostLookup.CachedWithKey(dns_key, DNS_TTL_NS) } {
+            provide { http.Client.Live } {
+                provide { http.Client.Decompress(MAX_DECOMPRESS_BYTES) } { start(std.os.args()) }
+            }
+        }
+    }
+}

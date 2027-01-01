@@ -1,0 +1,49 @@
+namespace bloodytube
+
+pub fn c_back() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x0a0708) }
+pub fn c_side() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x070505) }
+pub fn c_bar() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x0e0a0b) }
+pub fn c_raised() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x171213) }
+pub fn c_selected() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x28161a) }
+pub fn c_border() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x2a1f21) }
+pub fn c_text() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xf6f0f0) }
+pub fn c_dim() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xb5aaac) }
+pub fn c_faint() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x8b7f81) }
+pub fn c_blood() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xe0122f) }
+pub fn c_bright() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xff3550) }
+pub fn c_vein_track() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x2d181c) }
+
+priv fn pen(c: ui.tokens.PackedColor, bold: bool) -> tui.InkPen {
+    tui.InkPen { foreground: c, attributes: if bold { ui.tokens.ATTR_BOLD } else { 0u16 } }
+}
+
+pub fn blood_theme() -> tui.Theme {
+    tui.Theme {
+        sunken: c_side()
+        base: c_back()
+        raised: c_raised()
+        overlay: c_raised()
+        selected: c_selected()
+        text: pen(c_text(), false)
+        title: pen(c_text(), true)
+        quiet: pen(c_dim(), false)
+        faint: pen(c_faint(), false)
+        accent: pen(c_blood(), true)
+        link: pen(c_bright(), false)
+        ok: pen(c_text(), false)
+        warn: pen(c_bright(), false)
+        danger: pen(c_bright(), true)
+        border: c_border()
+        border_focus: c_blood()
+        depth: .Truecolor
+        mode: .Dark
+    }
+}
+
+pub fn status_glyph(status: core.PlayStatus) -> str {
+    if status == .Playing { return "▶" }
+    if status == .Paused { return "⏸" }
+    if status == .Loading { return "◌" }
+    if status == .Failed { return "!" }
+    "■"
+}

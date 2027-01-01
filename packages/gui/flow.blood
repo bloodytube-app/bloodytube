@@ -1,0 +1,156 @@
+namespace gui
+
+pub const POUR_S: f32 = 0.62
+pub const DRAIN_S: f32 = 0.95
+pub const EDGE_REACH: f32 = 84.0
+priv const HOLD_MOST_S: f32 = 15.0
+priv const SIDE_LEAST: f32 = 240.0
+priv const SIDE_MOST: f32 = 400.0
+priv const SIDE_SNAP: f32 = 150.0
+priv const PULL: f32 = 190.0
+priv const DRAG: f32 = 19.0
+priv const SPRAY_MS: i64 = 33
+
+pub struct Flow {
+    pub ticking: bool = false
+    pub last_ns: u64 = 0
+    pub time: f32 = 0.0
+    pub side_x: f32 = 0.0
+    pub side_v: f32 = 0.0
+    pub grip: bool = false
+    pub surge: f32 = 0.0
+    pub spot: str = ""
+    pub age: f32 = 0.0
+    pub left: f32 = -1.0
+    pub reel: str = ""
+    pub gap: f32 = 0.0
+    pub cross: Cross = Cross {}
+}
+
+@derive(Eq)
+pub enum Play {
+    Nothing,
+    Toggle,
+    Card(core.Card),
+    From { key: str, tracks: Vec<u32>, at: u64 },
+}
+
+pub fn State.side_small(s: State) -> bool { s.core.side_compact || s.narrow() }
+
+pub fn State.full_w(s: State) -> f32 { std.f32.clamp(s.core.side_w.to_f32(), SIDE_LEAST, SIDE_MOST) }
+
+pub fn State.side_goal(s: State) -> f32 { if s.side_small() { SIDE_SMALL } else { s.full_w() } }
+
+pub fn State.side_w(s: State) -> f32 { if s.flow.side_x > 0.0 { s.flow.side_x } else { s.side_goal() } }
+
+pub fn State.side_open(s: State) -> f32 { if s.laid_out() { 1.0 } else { s.side_docked() } }
+
+pub fn State.side_docked(s: State) -> f32 { std.f32.clamp((s.side_w() - 120.0) / 80.0, 0.0, 1.0) }
+
+pub fn State.poured(s: State, spot: str) -> bool { !spot.is_empty() && s.flow.spot == spot }
+
+pub fn State.awaited(s: State, spot: str) -> bool { s.poured(spot) && s.flow.left < 0.0 && s.is_waiting() }
+
+priv fn State.is_waiting(s: State) -> bool { !s.pending.is_empty() || s.core.play.status == .Loading }
+
+pub fn Flow.pour(mut f: Flow, spot: str) {
+    f.spot = spot.clone()
+    f.age = 0.0
+    f.left = -1.0
+}
+
+pub fn Flow.busy(f: Flow) -> bool { f.stirs() || f.cross.moving() }
+
+priv fn Flow.stirs(f: Flow) -> bool { f.side_x > 0.0 || !f.spot.is_empty() || !f.reel.is_empty() }
+
+pub fn Flow.stamp(f: Flow) -> u64 {
+    if !f.stirs() { return 0 }
+    stamp([bits(f.time), bits(f.surge), bits(f.age), bits(f.left), bits(f.side_x), bits(f.gap)])
+}
+
+pub fn State.start_slide(mut s: State, was: f32) {
+    if s.calm || s.flow.side_x > 0.0 || (s.side_goal() - was).abs() < 40.0 { return }
+    s.flow.side_x = was
+    s.flow.side_v = 0.0
+}
+
+pub fn State.grip_side(mut s: State, x: f32) {
+    let to = std.f32.clamp(x, SIDE_SMALL, SIDE_MOST)
+    let moved = (to - s.side_w()).abs()
+    s.flow.grip = true
+    s.flow.side_v = 0.0
+    s.flow.side_x = to
+    s.flow.surge = std.f32.clamp(s.flow.surge + moved / 70.0, 0.0, 1.0)
+}
+
+pub fn State.drop_side(mut s: State, x: f32) {
+    s.flow.grip = false
+    s.core.side_compact = x < SIDE_SNAP
+    if x >= SIDE_SNAP { s.core.side_w = std.f32.round(std.f32.clamp(x, SIDE_LEAST, SIDE_MOST)).to_u32() }
+}
+
+priv fn State.move_side(mut s: State, dt: f32) {
+    if s.flow.side_x <= 0.0 { return }
+    s.flow.surge *= std.f32.exp(0.0 - dt * 2.4)
+    if s.flow.grip { return }
+    let goal = s.side_goal()
+    let v = s.flow.side_v + ((goal - s.flow.side_x) * PULL - s.flow.side_v * DRAG) * dt
+    s.flow.side_v = v
+    s.flow.side_x = std.f32.clamp(s.flow.side_x + v * dt, SIDE_SMALL - 5.0, SIDE_MOST + 12.0)
+    s.flow.surge = std.f32.max(s.flow.surge, std.f32.min(v.abs() / 1000.0, 1.0))
+    s.rest_side(goal)
+}
+
+priv fn State.rest_side(mut s: State, goal: f32) {
+    if (s.flow.side_x - goal).abs() > 0.3 || s.flow.side_v.abs() > 5.0 { return }
+    s.flow.side_x = goal
+    s.flow.side_v = 0.0
+    if s.flow.surge < 0.02 {
+        s.flow.side_x = 0.0
+        s.flow.surge = 0.0
+    }
+}
+
+priv fn State.move_spill(mut s: State, dt: f32) {
+    if s.flow.spot.is_empty() { return }
+    s.flow.age += dt
+    if s.flow.left < 0.0 { return s.let_spill_go() }
+    s.flow.left += dt
+    if s.flow.left > DRAIN_S { s.flow.spot = "" }
+}
+
+priv fn State.let_spill_go(mut s: State) {
+    let held = s.is_waiting() && s.flow.age < HOLD_MOST_S
+    if s.flow.age >= POUR_S && !held { s.flow.left = 0.0 }
+}
+
+pub fn State.step_flow(mut s: State, dt: f32) {
+    s.flow.time += dt
+    s.move_side(dt)
+    s.move_spill(dt)
+    s.flow.glide(dt)
+    s.flow.cross.step(dt)
+    s.step_words(dt)
+    s.step_record(dt)
+    s.off = std.f32.clamp(s.off, 0.0, s.main_most())
+}
+
+pub fn State.next_frame(mut s: State) {
+    let gone = if s.flow.last_ns > 0 && s.now_ns > s.flow.last_ns { (s.now_ns - s.flow.last_ns).to_f64() / 1_000_000_000.0 } else { 0.016 }
+    s.flow.last_ns = s.now_ns
+    s.flow.ticking = false
+    s.step_flow(std.f32.min(gone.to_f32(), 0.034))
+}
+
+priv fn State.moves_fast(s: State) -> bool { s.flow.busy() || s.words_moving() || s.record_moves() }
+
+pub fn State.keep_flowing(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let quick = s.moves_fast()
+    if !quick && !s.spray_moves() {
+        s.flow.last_ns = 0
+        return
+    }
+    if s.flow.ticking { return }
+    s.flow.ticking = true
+    cmds.after(std.time.millis(if quick { 16 } else { SPRAY_MS }), .Frame)
+}

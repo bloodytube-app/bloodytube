@@ -1,0 +1,135 @@
+namespace bloodytube
+
+@derive(Copy, std.Json)
+pub struct ReplayReport {
+    pub tracks_loaded: u64 = 0
+    pub search_hits: u64 = 0
+    pub queue_upcoming: u64 = 0
+    pub palette_hits: u64 = 0
+    pub lyrics_len: u64 = 0
+    pub rendered_bytes: u64 = 0
+    pub frames_decoded: u64 = 0
+    pub stream_is_opus: bool = false
+}
+
+pub fn seed_demo_state(dir: str) -> core.State needs { std.sys.Fs } {
+    let s = core.State {}
+    if (try std.sys.Fs.read("$dir/search.json")).ok() is .Some(raw) {
+        let songs = innertube.parse_search(raw.view_of()) ?? []
+        core.on(mut s, .HomeLoaded { mood: "", moods: [], shelves: [core.songs_feed("Quick Picks", songs)] })
+    }
+    s
+}
+
+priv fn replay_decode_wav(wav_path: str) -> u64 needs { audio.Native } {
+    let .Some(p) = audio.Player.open(true) else { return 0 }
+    defer audio.Player.close(move p)
+    p.set_volume(80, false)
+    if !p.load(wav_path, "") { return 0 }
+    let _ = p.wait_done()
+    p.snapshot().frames_decoded
+}
+
+priv fn load_fixture_state(dir: str) -> (core.State, bool) needs { std.sys.Fs } {
+    let s = core.State {}
+    let search_txt = (try std.sys.Fs.read_text("$dir/search.json")).ok() ?? ""
+    let next_txt = (try std.sys.Fs.read_text("$dir/next.json")).ok() ?? ""
+    let lyrics_txt = (try std.sys.Fs.read_text("$dir/lyrics.json")).ok() ?? ""
+    let player_txt = (try std.sys.Fs.read_text("$dir/player.json")).ok() ?? ""
+    let is_opus = false
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/youtubei/v1/search", 200, search_txt)
+        http.ClientStubCtrl.on_post("/youtubei/v1/next", 200, next_txt)
+        http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, lyrics_txt)
+        http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, player_txt)
+        is_opus = drive_stub_session(mut s)
+    }
+    (s, is_opus)
+}
+
+priv fn drive_stub_session(mut s: core.State) -> bool needs { http.Client } {
+    core.on(mut s, .SubmitSearch("velvet harbor"))
+    let songs = (try innertube.search_songs("velvet harbor")).ok() ?? []
+    core.on(mut s, .SearchLoaded { query: "velvet harbor", tracks: songs })
+    core.on(mut s, .ActivateSelected)
+    core.on(mut s, .ToggleLikeNow)
+    let vid = if s.current_track() is .Some(t) { t.id.clone() } else { "" }
+    let next = (try innertube.fetch_next(vid)).ok() ?? innertube.NextResult {}
+    core.on(mut s, .NextLoaded { video_id: vid.clone(), tracks: next.tracks })
+    let lyr = (try innertube.fetch_lyrics(vid)).ok() ?? core.LyricsResult {}
+    core.on(mut s, .LyricsLoaded { result: lyr })
+    if (try innertube.resolve_innertube("guest", vid)).ok() is .Some(info) {
+        let opus = info.mime.contains("opus")
+        core.on(mut s, .StreamResolved { track_idx: 0u32, video_id: vid, info })
+        return opus
+    }
+    false
+}
+
+priv fn render_once(s: core.State) -> u64 {
+    let app = tui.TestApp.new<core.Msg>(120, 36)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    app.ansi_len()
+}
+
+pub fn run_replay(dir: str) -> ReplayReport needs { std.sys.Fs, audio.Native } {
+    let (s, is_opus) = load_fixture_state(dir)
+    core.on(mut s, .AudioTick { take: s.play.take, status: .Playing, pos_ms: 90_000, dur_ms: 430_000 })
+    let bytes = render_once(s)
+    core.on(mut s, .OpenPalette)
+    core.on(mut s, .PaletteInput("paper"))
+    let pal_hits = if s.palette is .Some(p) { p.found.len() } else { 0 }
+    let frames = replay_decode_wav("$dir/tone.wav")
+    ReplayReport {
+        tracks_loaded: s.lib.tracks.len()
+        search_hits: s.lib.search_ids.len()
+        queue_upcoming: s.queue.upcoming(10).len()
+        palette_hits: pal_hits
+        lyrics_len: s.lyrics.text.len()
+        rendered_bytes: bytes
+        frames_decoded: frames
+        stream_is_opus: is_opus
+    }
+}
+
+priv fn step_bench(mut s: core.State, mut app: tui.TestApp<core.Msg>, i: u64) -> u64 {
+    core.on(mut s, .MoveSelection(if i % 2 == 0 { 1 } else { -1 }))
+    core.on(mut s, .AudioTick { take: s.play.take, status: .Playing, pos_ms: (i * 1000) % 430_000, dur_ms: 430_000 })
+    core.on(mut s, .OpenPalette)
+    core.on(mut s, .PaletteInput("paper"))
+    core.on(mut s, .CloseOverlay)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    app.ansi_len()
+}
+
+pub fn run_growth_kb(dir: str, iters: u64) -> u64 needs { std.sys.Fs, audio.Native } {
+    let (s, _) = load_fixture_state(dir)
+    let app = tui.TestApp.new<core.Msg>(120, 36)
+    let _ = step_bench(mut s, mut app, 0)
+    let start_kb = audio.rss_kb()
+    for i in 1..iters {
+        let _ = step_bench(mut s, mut app, i)
+    }
+    let end_kb = audio.rss_kb()
+    if end_kb > start_kb { end_kb - start_kb } else { 0 }
+}
+
+pub fn run_bench_iters(dir: str, iters: u64) -> ReplayReport needs { std.sys.Fs, audio.Native } {
+    let (s, is_opus) = load_fixture_state(dir)
+    let app = tui.TestApp.new<core.Msg>(120, 36)
+    let last_bytes: u64 = 0
+    for i in 0..iters {
+        last_bytes = step_bench(mut s, mut app, i)
+    }
+    let frames = replay_decode_wav("$dir/tone.wav")
+    ReplayReport {
+        tracks_loaded: s.lib.tracks.len()
+        search_hits: s.lib.search_ids.len()
+        queue_upcoming: s.queue.upcoming(10).len()
+        palette_hits: core.build_palette(s, "paper").found.len()
+        lyrics_len: s.lyrics.text.len()
+        rendered_bytes: last_bytes
+        frames_decoded: frames
+        stream_is_opus: is_opus
+    }
+}
